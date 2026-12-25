@@ -4,6 +4,9 @@
  */
 
 export type ThinkingStyle = 'خوف معرفي' | 'فضول معرفي' | 'تفكير سطحي' | 'تفكير نقدي';
+export type ThinkingStyleDisplayLabel = 'تخوف' | 'فضول معرفي' | 'تفكير سطحي' | 'تفكير نقدي';
+export type SyncState = 'synced' | 'local_pending' | 'cloud_pending' | 'sync_failed';
+export type SessionLifecycleState = 'active' | 'frozen' | 'closed';
 
 export interface StudentAnswers {
   // المحور 1: التصور الأولي للفلسفة
@@ -89,8 +92,37 @@ export interface AIDiagnosisResult {
   remedialPlan?: RemedialStep[];
 }
 
+export type ViolationCategory = 'paste' | 'focus' | 'environment' | 'shortcut';
+
+export type ViolationStatus = 'blocked' | 'observed' | 'needs_review';
+
+export type ViolationOutcome = 'prevented' | 'logged' | 'flagged_for_review';
+
+export type ViolationEventType =
+  | 'paste_attempt'
+  | 'paste_shortcut'
+  | 'paste_context_menu'
+  | 'drag_drop_attempt'
+  | 'tab_switch'
+  | 'window_blur'
+  | 'focus_lost'
+  | 'fullscreen_exit'
+  | 'copy_attempt'
+  | 'copy_paste'
+  | 'devtools_suspect'
+  | 'idle_timeout'
+  | 'multi_tab'
+  | 'page_reload'
+  | 'other';
+
 export interface ViolationRecord {
   type: string;
+  eventType?: ViolationEventType;
+  category?: ViolationCategory;
+  status?: ViolationStatus;
+  outcome?: ViolationOutcome;
+  eventId?: string;
+  fieldHint?: string;
   time: string;
   duration?: number; // duration in seconds
   count: number;
@@ -152,13 +184,45 @@ export interface OwnerLinkRecord {
 }
 
 export interface ViolationEventRecord {
+  eventId?: string;
   seq: number;
   studentAuthUid: string;
   sessionId: string;
-  type: 'tab_switch' | 'window_blur' | 'fullscreen_exit' | 'copy_paste' | 'idle_timeout' | 'devtools_suspect' | 'focus_lost' | 'other';
+  submissionId?: string;
+  type: ViolationEventType;
+  category?: ViolationCategory;
+  status?: ViolationStatus;
+  outcome?: ViolationOutcome;
+  summary?: string;
+  fieldHint?: string;
   details?: string;
   advisoryOnly: true;
+  clientOccurredAt?: string;
   occurredAt?: string;
+}
+
+export interface IntegrityTimelineEntry {
+  eventId: string;
+  seq?: number;
+  type: ViolationEventType;
+  category: ViolationCategory;
+  status: ViolationStatus;
+  outcome: ViolationOutcome;
+  summary: string;
+  fieldHint?: string;
+  clientOccurredAt: string;
+  count?: number;
+}
+
+export interface IntegritySummary {
+  totalEvents: number;
+  blockedPasteCount: number;
+  observedFocusCount: number;
+  needsReviewCount: number;
+  reviewStatus: 'clean' | 'observed' | 'needs_review';
+  byType: Record<string, number>;
+  byCategory: Record<ViolationCategory, number>;
+  timeline: IntegrityTimelineEntry[];
 }
 
 export interface StudentSubmission {
@@ -182,12 +246,13 @@ export interface StudentSubmission {
   deliveryChannel?: 'realtime_direct' | 'offline_requeued' | 'standard_api';
 
   // Local / Cloud synchronization metadata
-  syncState?: 'synced' | 'local_pending' | 'cloud_pending';
+  syncState?: SyncState;
   localUpdatedAt?: string;
   cloudSyncedAt?: string;
 
-  // Supervision mode data (strictly advisory)
+  // Supervision mode & answer integrity data (strictly advisory, non-punitive)
   violations?: ViolationRecord[];
+  integritySummary?: IntegritySummary;
   reliabilityIndex?: number;
   proctoringAdvisory?: boolean;
 
@@ -248,9 +313,14 @@ export interface DiagnosticSession {
   isActive?: boolean;
   supervisedMode?: boolean; // الوضع التشخيصي المراقب (استرشادي فقط)
   isFrozen?: boolean; // تجميد الجلسة لمنع التلاميذ من إرسال إجابات جديدة
+  lifecycleState?: SessionLifecycleState; // active = مفتوحة، frozen = مجمدة مؤقتاً، closed = منتهية
+  closedAt?: string;
   formId?: string; // معرف استمارة التشخيص المتبعة
   formTitle?: string; // عنوان الاستمارة المربوطة بالجلسة
   questions?: any[]; // الأسئلة المخصصة المربوطة بالجلسة
+  syncState?: SyncState;
+  localUpdatedAt?: string;
+  cloudSyncedAt?: string;
   customWeights?: {
     tabLeave?: number;
     fullscreen?: number;
@@ -349,6 +419,9 @@ export interface FormDocument {
   pedagogicalGoal?: string;
   aim?: string;
   measuredIndicators?: string[];
+  syncState?: SyncState;
+  localUpdatedAt?: string;
+  cloudSyncedAt?: string;
 }
 
 export type NotificationPriority = 'عادي' | 'مهم' | 'مرتفع';
@@ -442,6 +515,31 @@ export interface NotificationProviderStatus {
     apiVersion: string;
     statusLabel: string;
   };
+}
+
+export interface PedagogicalResource {
+  id: string;
+  kind: 'resource' | 'article';
+  title: string;
+  description: string;
+  targetLevel: string;
+  url: string;
+  contentBody: string;
+  status: 'published' | 'archived';
+  createdByUid: string;
+  createdByEmail?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ContactMessage {
+  id: string;
+  name: string;
+  email: string;
+  subject: string;
+  message: string;
+  status: 'new' | 'read' | 'archived';
+  createdAt: string;
 }
 
 

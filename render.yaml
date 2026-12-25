@@ -1,0 +1,41 @@
+# Render Free single-origin blueprint for PhiloScan (Fallback Plan 2)
+# Serves both React/Vite SPA (dist/) and Express backend from the same origin (zero credit card, zero Blaze).
+# NOTE: Free web services spin down after 15 minutes of inactivity and use an ephemeral filesystem.
+# Do NOT commit real secrets here; configure all sync:false variables in the Render dashboard.
+
+services:
+  - type: web
+    name: philoscan-web
+    runtime: node
+    plan: free
+    region: frankfurt
+    branch: main
+    autoDeploy: true
+    buildCommand: npm ci && npm run build
+    startCommand: npm run start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: FIREBASE_PROJECT_ID
+        value: project-ae3ca3a5-d34f-42a5-a4a
+      - key: FIRESTORE_DATABASE_ID
+        value: ai-studio-d15e3b81-015e-4e2a-bd5c-ec61f18d0bde
+      - key: FIREBASE_PROJECT_NUMBER
+        value: "161687262096"
+      - key: ALLOWED_APP_IDS
+        value: 1:161687262096:web:c538d2fd221174a4d19915
+      - key: ALLOW_MISSING_APP_CHECK_IN_DEV
+        value: "false"
+      - key: REQUIRE_APP_CHECK
+        value: "false"
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: ANALYSIS_HMAC_SECRET
+        generateValue: true
+      - key: ADMIN_SECRET_KEY
+        sync: false
+      - key: ALLOWED_CORS_ORIGINS
+        sync: false
+      - key: APP_URL
+        sync: false

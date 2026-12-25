@@ -47,6 +47,7 @@ import AboutPlatform from './components/AboutPlatform';
 import AdminLogin from './components/AdminLogin';
 import LandingPage from './components/LandingPage';
 import { getTeacherRequestHeaders } from './lib/firebase';
+import { extractSessionIdFromUrl, normalizeSessionCodeInput } from './lib/sessionCode';
 
 type ViewState = 'home' | 'form' | 'teacher' | 'about' | 'admin';
 
@@ -65,20 +66,26 @@ export default function App() {
     return 'home';
   });
   
-  const [studentSessionId, setStudentSessionId] = useState<string>(() => {
-    const path = window.location.pathname;
-    if (path.startsWith('/session/')) {
-      return path.split('/session/')[1]?.toUpperCase() || '';
-    }
-    const hash = window.location.hash;
-    if (hash.startsWith('#/session/')) {
-      return hash.split('#/session/')[1]?.toUpperCase() || '';
-    }
-    return '';
-  });
+  const [studentSessionId, setStudentSessionId] = useState<string>(() =>
+    extractSessionIdFromUrl(window.location.pathname, window.location.hash)
+  );
 
   const [isMenuOpen, setIsMenuOpen] = useState(false);
   const [homeSessionCode, setHomeSessionCode] = useState('');
+  const [isStudentFormLocked, setIsStudentFormLocked] = useState(false);
+  const isStudentFormLockedRef = React.useRef(false);
+  const studentSessionIdRef = React.useRef(studentSessionId);
+  React.useEffect(() => {
+    isStudentFormLockedRef.current = isStudentFormLocked;
+  }, [isStudentFormLocked]);
+  React.useEffect(() => {
+    studentSessionIdRef.current = studentSessionId;
+  }, [studentSessionId]);
+  React.useEffect(() => {
+    if (view !== 'form') {
+      setIsStudentFormLocked(false);
+    }
+  }, [view]);
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(() => {
     const sessionStr = localStorage.getItem('philoscan_teacher_session');
     if (sessionStr) {
@@ -103,6 +110,8 @@ export default function App() {
   const [isContactOpen, setIsContactOpen] = useState(false);
   const [contactForm, setContactForm] = useState({ name: '', email: '', subject: '', message: '' });
   const [contactSuccess, setContactSuccess] = useState(false);
+  const [isSubmittingContact, setIsSubmittingContact] = useState(false);
+  const [contactError, setContactError] = useState<string | null>(null);
 
   // User Suggestion and Bug Report States
   const [isReportOpen, setIsReportOpen] = useState(false);
@@ -120,16 +129,45 @@ export default function App() {
     }, 4000);
   };
 
-  const handleContactSubmit = (e: React.FormEvent) => {
+  const handleContactSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    // Simulate real database or API logging
-    console.log('PhiloScan Contact Submission:', contactForm);
-    setContactSuccess(true);
-    setTimeout(() => {
-      setContactSuccess(false);
-      setContactForm({ name: '', email: '', subject: '', message: '' });
-      setIsContactOpen(false);
-    }, 2800);
+    const trimmedName = contactForm.name.trim();
+    const trimmedEmail = contactForm.email.trim();
+    const trimmedSubject = contactForm.subject.trim();
+    const trimmedMessage = contactForm.message.trim();
+    if (!trimmedName || !trimmedEmail || !trimmedSubject || !trimmedMessage) {
+      setContactError('يرجى تعبئة جميع الحقول المطلوبة.');
+      return;
+    }
+
+    setIsSubmittingContact(true);
+    setContactError(null);
+    try {
+      const res = await fetch('/api/contact', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: trimmedName,
+          email: trimmedEmail,
+          subject: trimmedSubject,
+          message: trimmedMessage,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'تعذر إرسال الرسالة، يرجى المحاولة مجدداً.');
+      }
+      setContactSuccess(true);
+      setTimeout(() => {
+        setContactSuccess(false);
+        setContactForm({ name: '', email: '', subject: '', message: '' });
+        setIsContactOpen(false);
+      }, 2800);
+    } catch (err: any) {
+      setContactError(err?.message || 'حدث خطأ أثناء إرسال الرسالة.');
+    } finally {
+      setIsSubmittingContact(false);
+    }
   };
 
   const handleReportSubmit = async (e: React.FormEvent) => {
@@ -235,15 +273,26 @@ export default function App() {
   // Sync state with url hash and path changes for robust routing
   React.useEffect(() => {
     const handleNavigationSync = () => {
+      if (isStudentFormLockedRef.current) {
+        const lockedSid = studentSessionIdRef.current;
+        const lockedPath = lockedSid ? `/session/${lockedSid}` : '/';
+        const lockedHash = lockedSid ? `#/session/${lockedSid}` : '#/form';
+        if (window.location.pathname !== lockedPath) {
+          window.history.pushState({ philoscanFormLocked: true }, '', lockedPath);
+        }
+        if (window.location.hash !== lockedHash) {
+          window.location.hash = lockedHash;
+        }
+        setView('form');
+        showAppToast('وضع الاستمارة مقيد حالياً، لا يمكن الرجوع أو المغادرة إلا بعد إكمال الإجابات وإرسالها.', 'error');
+        return;
+      }
+
       const path = window.location.pathname;
       const hash = window.location.hash;
 
-      if (path.startsWith('/session/')) {
-        const sid = path.split('/session/')[1]?.toUpperCase() || '';
-        setStudentSessionId(sid);
-        setView('form');
-      } else if (hash.startsWith('#/session/')) {
-        const sid = hash.split('#/session/')[1]?.toUpperCase() || '';
+      if (path.startsWith('/session/') || hash.startsWith('#/session/')) {
+        const sid = extractSessionIdFromUrl(path, hash);
         setStudentSessionId(sid);
         setView('form');
       } else if (hash === '#/about') {
@@ -251,6 +300,7 @@ export default function App() {
       } else if (hash === '#/teacher' || hash.startsWith('#/teacher?')) {
         setView('teacher');
       } else if (hash === '#/form') {
+        setStudentSessionId('');
         setView('form');
       } else if (hash === '#/admin') {
         setView('admin');
@@ -274,6 +324,10 @@ export default function App() {
   }, []);
 
   const navigateTo = (newView: ViewState, customSessionId?: string) => {
+    if (view === 'form' && isStudentFormLocked && newView !== 'form') {
+      showAppToast('وضع الاستمارة مقيد حالياً، لا يمكن الرجوع أو المغادرة إلا بعد إكمال الإجابات وإرسالها.', 'error');
+      return;
+    }
     setView(newView);
     setIsMenuOpen(false);
     if (newView === 'home') {
@@ -298,7 +352,9 @@ export default function App() {
       }
       window.location.hash = '#/admin';
     } else if (newView === 'form') {
-      const targetSession = customSessionId || studentSessionId;
+      const targetSession = customSessionId !== undefined
+        ? normalizeSessionCodeInput(customSessionId)
+        : '';
       setStudentSessionId(targetSession);
       if (targetSession) {
         if (window.location.pathname !== `/session/${targetSession}`) {
@@ -328,9 +384,12 @@ export default function App() {
     visible: { opacity: 1, y: 0, transition: { duration: 0.35 } }
   };
 
+  const hideChromeForLockedForm = view === 'form' && isStudentFormLocked;
+
   return (
-    <div className="min-h-screen flex flex-col justify-between py-3 sm:py-6 overflow-x-clip">
+    <div className={hideChromeForLockedForm ? 'min-h-screen flex flex-col overflow-x-clip bg-[#F4F7F9]' : 'min-h-screen flex flex-col justify-between py-3 sm:py-6 overflow-x-clip'}>
       {/* Dynamic Header */}
+      {!hideChromeForLockedForm && (
       <header className="max-w-6xl w-full mx-auto px-3 sm:px-6 mb-2 flex justify-between items-center gap-2 relative z-50">
         <div 
           onClick={() => navigateTo('home')} 
@@ -421,8 +480,10 @@ export default function App() {
           </button>
         </div>
       </header>
+      )}
 
       {/* Mobile Nav Dropdown */}
+      {!hideChromeForLockedForm && (
       <motion.div
         initial={false}
         animate={isMenuOpen ? "open" : "closed"}
@@ -477,9 +538,10 @@ export default function App() {
           </button>
         </div>
       </motion.div>
+      )}
 
       {/* Main Content Workspace */}
-      <main className="flex-1 w-full max-w-7xl mx-auto px-3 sm:px-6 flex items-center justify-center min-w-0">
+      <main className={hideChromeForLockedForm ? 'flex-1 w-full min-w-0' : 'flex-1 w-full max-w-7xl mx-auto px-3 sm:px-6 flex items-center justify-center min-w-0'}>
         {view === 'home' && (
           <LandingPage onNavigate={navigateTo} onShowToast={(msg) => showAppToast(msg)} />
         )}
@@ -489,7 +551,11 @@ export default function App() {
         )}
 
         {view === 'form' && (
-          <StudentForm currentSessionId={studentSessionId} onBackToHome={() => navigateTo('home')} />
+          <StudentForm
+            currentSessionId={studentSessionId}
+            onBackToHome={() => navigateTo('home')}
+            onLockStateChange={setIsStudentFormLocked}
+          />
         )}
 
         {view === 'teacher' && (
@@ -508,6 +574,7 @@ export default function App() {
       </main>
 
       {/* Footer */}
+      {!hideChromeForLockedForm && (
       <footer className="w-full bg-[#0a0f1d] text-slate-300 border-t border-slate-900 mt-16 shadow-xl relative overflow-hidden" dir="rtl">
         {/* Subtle decorative grid effect inside footer */}
         <div className="absolute inset-0 bg-[linear-gradient(to_right,#1e293b_1px,transparent_1px),linear-gradient(to_bottom,#1e293b_1px,transparent_1px)] bg-[size:4rem_4rem] [mask-image:radial-gradient(ellipse_60%_50%_at_50%_50%,#000_70%,transparent_100%)] opacity-10 pointer-events-none"></div>
@@ -698,6 +765,7 @@ export default function App() {
           </div>
         </div>
       </footer>
+      )}
 
       {/* FOOTER MODALS COMPLIANCE AT END OF RUNTIME */}
       {/* Privacy Policy Modal */}
@@ -924,12 +992,28 @@ export default function App() {
                     />
                   </div>
 
+                  {contactError && (
+                    <div className="p-3 bg-rose-50 border border-rose-200 text-rose-700 rounded-xl text-xs font-bold">
+                      {contactError}
+                    </div>
+                  )}
+
                   <button 
                     type="submit"
-                    className="w-full py-3 min-h-[48px] bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-xl shadow-md hover:shadow-lg transition flex items-center justify-center gap-1.5 cursor-pointer mt-4"
+                    disabled={isSubmittingContact}
+                    className="w-full py-3 min-h-[48px] bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white font-bold text-xs rounded-xl shadow-md hover:shadow-lg transition flex items-center justify-center gap-1.5 cursor-pointer mt-4"
                   >
-                    <Send className="w-4 h-4" />
-                    <span>إرسال الرسالة الإلكترونية</span>
+                    {isSubmittingContact ? (
+                      <>
+                        <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                        <span>جاري إرسال الرسالة...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Send className="w-4 h-4" />
+                        <span>إرسال الرسالة الإلكترونية</span>
+                      </>
+                    )}
                   </button>
                 </form>
               )}

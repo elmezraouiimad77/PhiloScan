@@ -199,3 +199,144 @@ test('signAnalysisEnvelope + verifyAnalysisEnvelope validates authentic envelope
   assert.equal(secondReplay.signatureIntegrity, 'replayed');
   assert.equal(secondReplay.replayed, true);
 });
+
+test('Idempotent verifyAnalysisEnvelope succeeds 3x for same package and rejects any signed field edit or jti payload swap', () => {
+  const replayCache = new JtiReplayCache();
+  const answers = { q1: 'إجابة أولى' };
+  const analysis = { classification: 'فضول معرفي', summary: 'تحليل سليم' };
+  const nowMs = Date.parse('2026-11-24T12:00:00.000Z');
+  const envelope = signAnalysisEnvelope({
+    submissionId: 'SESS2_stuXYZ',
+    sessionId: 'SESS2',
+    studentAuthUid: 'stuXYZ',
+    answers,
+    analysis,
+    analysisOrigin: 'heuristic',
+    signedAt: '2026-11-24T11:50:00.000Z',
+    jti: 'jti-idempotent-001',
+    secret: TEST_SECRET,
+  });
+
+  // 1st, 2nd, 3rd verification of identical authentic package all succeed without burning jti
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const res = verifyAnalysisEnvelope({
+      envelope,
+      submissionId: 'SESS2_stuXYZ',
+      sessionId: 'SESS2',
+      studentAuthUid: 'stuXYZ',
+      answers,
+      analysis,
+      consumeReplayNonce: false,
+      replayCache,
+      nowMs,
+      secret: TEST_SECRET,
+    });
+    assert.equal(res.valid, true, `Attempt ${attempt} should succeed`);
+    assert.equal(res.signatureIntegrity, 'valid');
+    assert.equal(res.replayed, false);
+  }
+
+  // Tampering any signed field fails
+  const tamperedSignedAt = verifyAnalysisEnvelope({
+    envelope: { ...envelope, signedAt: '2026-11-24T11:51:00.000Z' },
+    submissionId: 'SESS2_stuXYZ',
+    sessionId: 'SESS2',
+    studentAuthUid: 'stuXYZ',
+    answers,
+    analysis,
+    consumeReplayNonce: false,
+    replayCache,
+    nowMs,
+    secret: TEST_SECRET,
+  });
+  assert.equal(tamperedSignedAt.valid, false);
+  assert.equal(tamperedSignedAt.signatureIntegrity, 'invalid');
+
+  const tamperedStudentUid = verifyAnalysisEnvelope({
+    envelope: { ...envelope, studentAuthUid: 'stuOTHER' },
+    submissionId: 'SESS2_stuXYZ',
+    sessionId: 'SESS2',
+    studentAuthUid: 'stuXYZ',
+    answers,
+    analysis,
+    consumeReplayNonce: false,
+    replayCache,
+    nowMs,
+    secret: TEST_SECRET,
+  });
+  assert.equal(tamperedStudentUid.valid, false);
+  assert.equal(tamperedStudentUid.signatureIntegrity, 'tampered');
+
+  const tamperedSession = verifyAnalysisEnvelope({
+    envelope: { ...envelope, sessionId: 'SESS999' },
+    submissionId: 'SESS2_stuXYZ',
+    sessionId: 'SESS2',
+    studentAuthUid: 'stuXYZ',
+    answers,
+    analysis,
+    consumeReplayNonce: false,
+    replayCache,
+    nowMs,
+    secret: TEST_SECRET,
+  });
+  assert.equal(tamperedSession.valid, false);
+  assert.equal(tamperedSession.signatureIntegrity, 'tampered');
+
+  const tamperedAnswersHash = verifyAnalysisEnvelope({
+    envelope: { ...envelope, answersHash: 'f'.repeat(64) },
+    submissionId: 'SESS2_stuXYZ',
+    sessionId: 'SESS2',
+    studentAuthUid: 'stuXYZ',
+    answers,
+    analysis,
+    consumeReplayNonce: false,
+    replayCache,
+    nowMs,
+    secret: TEST_SECRET,
+  });
+  assert.equal(tamperedAnswersHash.valid, false);
+  assert.equal(tamperedAnswersHash.signatureIntegrity, 'tampered');
+
+  const tamperedAnalysisHash = verifyAnalysisEnvelope({
+    envelope: { ...envelope, analysisHash: 'e'.repeat(64) },
+    submissionId: 'SESS2_stuXYZ',
+    sessionId: 'SESS2',
+    studentAuthUid: 'stuXYZ',
+    answers,
+    analysis,
+    consumeReplayNonce: false,
+    replayCache,
+    nowMs,
+    secret: TEST_SECRET,
+  });
+  assert.equal(tamperedAnalysisHash.valid, false);
+  assert.equal(tamperedAnalysisHash.signatureIntegrity, 'tampered');
+
+  // Reusing the SAME jti with a DIFFERENT signed payload is blocked as replayed
+  const swappedPayloadEnvelope = signAnalysisEnvelope({
+    submissionId: 'SESS2_stuXYZ',
+    sessionId: 'SESS2',
+    studentAuthUid: 'stuXYZ',
+    answers: { q1: 'إجابة بديلة مع نفس المعرّف' },
+    analysis,
+    analysisOrigin: 'heuristic',
+    signedAt: '2026-11-24T11:52:00.000Z',
+    jti: 'jti-idempotent-001',
+    secret: TEST_SECRET,
+  });
+  const reusedJtiMismatch = verifyAnalysisEnvelope({
+    envelope: swappedPayloadEnvelope,
+    submissionId: 'SESS2_stuXYZ',
+    sessionId: 'SESS2',
+    studentAuthUid: 'stuXYZ',
+    answers: { q1: 'إجابة بديلة مع نفس المعرّف' },
+    analysis,
+    consumeReplayNonce: false,
+    replayCache,
+    nowMs,
+    secret: TEST_SECRET,
+  });
+  assert.equal(reusedJtiMismatch.valid, false);
+  assert.equal(reusedJtiMismatch.signatureIntegrity, 'replayed');
+  assert.equal(reusedJtiMismatch.replayed, true);
+});

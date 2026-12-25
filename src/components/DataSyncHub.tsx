@@ -19,26 +19,51 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react';
-import { auth, getTeacherRequestHeaders } from '../lib/firebase';
+import { auth } from '../lib/firebase';
+import { classifySyncFailure } from '../lib/domainContracts';
 import {
   computeSyncDiff,
+  deleteLocalForm,
+  deleteLocalSession,
+  deleteLocalSubmission,
+  enqueuePendingFormSync,
+  enqueuePendingSessionSync,
+  enqueuePendingSubmissionSync,
+  getLocalForms,
+  getLocalSessions,
   getLocalSubmissions,
+  getPendingFormSyncs,
   getPendingOfflineSubmissions,
+  getPendingSessionSyncs,
+  getPendingSubmissionSyncs,
   getSheetExportRecords,
   getSyncSnapshotMeta,
+  mergeSubmissionsPreferringPending,
+  removePendingFormSync,
   removePendingOfflineSubmission,
+  removePendingSessionSync,
+  removePendingSubmissionSync,
+  saveLocalForm,
+  saveLocalForms,
+  saveLocalSession,
   saveLocalSessions,
+  saveLocalSubmission,
   saveLocalSubmissions,
   saveSheetExportRecord,
   saveSyncSnapshotMeta,
   SyncSnapshotMeta,
 } from '../lib/localStore';
 import {
+  deleteFormInFirestore,
+  deleteSessionInFirestore,
+  deleteSubmissionInFirestore,
   fetchFormsFromFirestore,
   fetchSessionsFromFirestore,
-  fetchSubmissionsFromFirestore,
-  syncSessionToFirestore,
-  syncSubmissionToFirestore,
+  fetchSubmissionsFromFirestoreDetailed,
+  repairUnpublishedSessionsInFirestore,
+  saveFormToFirestore,
+  saveSessionToFirestore,
+  saveSubmissionToFirestore,
 } from '../lib/firestoreSync';
 import {
   exportPhiloScanToGoogleSheets,
@@ -98,14 +123,18 @@ export const DataSyncHub: React.FC<DataSyncHubProps> = ({
 
   const refreshLocalAndHistory = async () => {
     if (!teacherEmail) return;
-    const [loc, pending, meta, exportsList] = await Promise.all([
-      getLocalSubmissions(teacherEmail),
+    const knownSessionIds = sessions.map((s) => s.sessionId).filter(Boolean);
+    const [loc, pendingSubs, pendingSubSyncs, pendingForms, pendingSessions, meta, exportsList] = await Promise.all([
+      getLocalSubmissions(teacherEmail, knownSessionIds),
       getPendingOfflineSubmissions(),
+      getPendingSubmissionSyncs(),
+      getPendingFormSyncs(),
+      getPendingSessionSyncs(),
       getSyncSnapshotMeta(teacherEmail),
       getSheetExportRecords(),
     ]);
     setLocalSubs(loc);
-    setPendingQueueCount(pending.length);
+    setPendingQueueCount(pendingSubs.length + pendingSubSyncs.length + pendingForms.length + pendingSessions.length);
     setSyncMeta(meta);
     setSheetExports(exportsList);
   };
@@ -144,88 +173,343 @@ export const DataSyncHub: React.FC<DataSyncHubProps> = ({
       : `PhiloScan - جميع الجلسات - ${datePart}`;
   }, [scopedSessionObj]);
 
-  // Manual Bidirectional Sync: IndexedDB <-> Express Server <-> Firestore
+  // Manual Bidirectional Sync: IndexedDB <-> Firestore (Forms, Sessions & Submissions)
   const handleManualFullSync = async () => {
     if (!teacherEmail) return;
     setSyncingAll(true);
     try {
-      const [currentLocalSubs, pendingQueue] = await Promise.all([
-        getLocalSubmissions(teacherEmail),
-        getPendingOfflineSubmissions(),
-      ]);
+      const knownSessionIds = sessions.map((s) => s.sessionId).filter(Boolean);
+      const [currentLocalSubs, pendingQueue, pendingSubSyncs, pendingForms, pendingSessions, localSessions] =
+        await Promise.all([
+          getLocalSubmissions(teacherEmail, knownSessionIds),
+          getPendingOfflineSubmissions(),
+          getPendingSubmissionSyncs(teacherEmail),
+          getPendingFormSyncs(teacherEmail),
+          getPendingSessionSyncs(teacherEmail),
+          getLocalSessions(teacherEmail),
+        ]);
 
-      const reconcileHeaders = await getTeacherRequestHeaders(teacherSession?.token, {
-        'Content-Type': 'application/json',
+      let syncedFormsCount = 0;
+      let failedFormsCount = 0;
+      let syncedSessionsCount = 0;
+      let failedSessionsCount = 0;
+      let syncedSubsToCloud = 0;
+      let failedSubsCount = 0;
+
+      const sessionMap = new Map<string, DiagnosticSession>();
+      [...localSessions, ...sessions].forEach((s) => {
+        const key = String(s?.sessionId || '').toUpperCase().trim();
+        if (key) sessionMap.set(key, s);
       });
-      const response = await fetch('/api/sync/reconcile', {
-        method: 'POST',
-        headers: reconcileHeaders,
-        body: JSON.stringify({
-          email: teacherEmail,
-          role: teacherSession?.role || 'teacher',
-          localSubmissions: currentLocalSubs,
-          localSessions: sessions,
-          offlineQueue: pendingQueue,
-        }),
-      });
 
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data.error || 'فشلت مزامنة البيانات مع الخادم.');
-      }
-
-      const reconciledSubs: StudentSubmission[] = data.submissions || [];
-      const reconciledSessions: DiagnosticSession[] = data.sessions || sessions;
-
-      // Clear any processed offline queue items
-      if (pendingQueue.length > 0 && (data.processedQueueCount || 0) > 0) {
-        await Promise.all(pendingQueue.map((item) => removePendingOfflineSubmission(item.localQueueId)));
-      }
-
-      // Mirror to Firestore if signed in with Firebase Auth
-      let syncedToCloud = 0;
-      let latestCloudSubs = cloudSubs;
       if (auth.currentUser) {
-        for (const sess of reconciledSessions) {
-          await syncSessionToFirestore(sess);
+        // 1. Flush pending forms
+        for (const item of pendingForms) {
+          if (item.action === 'delete') {
+            const delRes = await deleteFormInFirestore(item.formId);
+            if (delRes.ok) {
+              await removePendingFormSync(item.formId);
+              await deleteLocalForm(item.formId);
+              syncedFormsCount++;
+            } else {
+              failedFormsCount++;
+              await enqueuePendingFormSync({
+                ...item,
+                attempts: (item.attempts || 0) + 1,
+                lastError: delRes.error,
+              });
+            }
+          } else if (item.payload) {
+            const upRes = await saveFormToFirestore(item.payload);
+            if (upRes.ok) {
+              await removePendingFormSync(item.formId);
+              await saveLocalForm(upRes.form);
+              syncedFormsCount++;
+            } else {
+              failedFormsCount++;
+              const failCls = classifySyncFailure(undefined, upRes.error);
+              await saveLocalForm({ ...upRes.form, syncState: failCls.nextSyncState });
+              await enqueuePendingFormSync({
+                ...item,
+                attempts: (item.attempts || 0) + 1,
+                lastError: upRes.error,
+              });
+            }
+          }
         }
-        for (const sub of reconciledSubs) {
-          const ok = await syncSubmissionToFirestore(sub);
-          if (ok) syncedToCloud++;
+
+        // 2. Flush pending sessions & sync non-synced sessions to Firestore
+        const pendingSessionIds = new Set(
+          pendingSessions.map((p) => String(p.sessionId || '').toUpperCase().trim())
+        );
+
+        for (const item of pendingSessions) {
+          const key = String(item.sessionId || '').toUpperCase().trim();
+          if (item.action === 'delete') {
+            const delRes = await deleteSessionInFirestore(item.sessionId);
+            if (delRes.ok) {
+              await removePendingSessionSync(item.sessionId);
+              await deleteLocalSession(item.sessionId);
+              sessionMap.delete(key);
+              syncedSessionsCount++;
+            } else {
+              failedSessionsCount++;
+              await enqueuePendingSessionSync({
+                ...item,
+                attempts: (item.attempts || 0) + 1,
+                lastError: delRes.error,
+              });
+            }
+          } else if (item.payload) {
+            const saveRes = await saveSessionToFirestore(item.payload);
+            if (saveRes.ok) {
+              await removePendingSessionSync(item.sessionId);
+              await saveLocalSession(saveRes.session);
+              sessionMap.set(key, saveRes.session);
+              syncedSessionsCount++;
+            } else if (saveRes.skippedOwnershipMismatch) {
+              await removePendingSessionSync(item.sessionId);
+            } else {
+              failedSessionsCount++;
+              const pendingSess: DiagnosticSession = {
+                ...saveRes.session,
+                syncState: 'cloud_pending',
+              };
+              await saveLocalSession(pendingSess);
+              await enqueuePendingSessionSync({
+                ...item,
+                attempts: (item.attempts || 0) + 1,
+                lastError: saveRes.error,
+              });
+              sessionMap.set(key, pendingSess);
+            }
+          }
         }
-        latestCloudSubs = await fetchSubmissionsFromFirestore();
-        setCloudSubs(latestCloudSubs);
+
+        for (const [key, sess] of sessionMap.entries()) {
+          if (pendingSessionIds.has(key)) continue;
+          if (sess.syncState === 'synced') continue;
+          const saveRes = await saveSessionToFirestore(sess);
+          if (saveRes.ok) {
+            await saveLocalSession(saveRes.session);
+            sessionMap.set(key, saveRes.session);
+            syncedSessionsCount++;
+          } else if (saveRes.skippedOwnershipMismatch) {
+            await removePendingSessionSync(key);
+          } else {
+            failedSessionsCount++;
+            const failCls = classifySyncFailure(undefined, saveRes.error);
+            const pendingSess: DiagnosticSession = { ...saveRes.session, syncState: failCls.nextSyncState };
+            await saveLocalSession(pendingSess);
+            await enqueuePendingSessionSync({
+              sessionId: pendingSess.sessionId,
+              action: 'update',
+              teacherEmail,
+              payload: pendingSess,
+              queuedAt: new Date().toISOString(),
+              attempts: 1,
+              lastError: saveRes.error,
+            });
+            sessionMap.set(key, pendingSess);
+          }
+        }
+
+        const remoteSessions = await fetchSessionsFromFirestore().catch(() => [] as DiagnosticSession[]);
+        const repairRes = await repairUnpublishedSessionsInFirestore(remoteSessions).catch(() => ({
+          sessions: remoteSessions,
+          repairedIds: [] as string[],
+          failedIds: [] as string[],
+        }));
+        syncedSessionsCount += repairRes.repairedIds.length;
+        failedSessionsCount += repairRes.failedIds.length;
+        const remainingSessionPending = new Set(
+          (await getPendingSessionSyncs(teacherEmail)).map((p) => String(p.sessionId || '').toUpperCase().trim())
+        );
+        repairRes.sessions.forEach((rs) => {
+          const key = String(rs.sessionId || '').toUpperCase().trim();
+          if (key && !remainingSessionPending.has(key)) {
+            sessionMap.set(key, {
+              ...rs,
+              syncState: repairRes.failedIds.includes(key) ? 'cloud_pending' : 'synced',
+            });
+          }
+        });
       }
 
-      const stampedSubs: StudentSubmission[] = reconciledSubs.map((s) => ({
-        ...s,
-        syncState: 'synced',
-        cloudSyncedAt: auth.currentUser ? new Date().toISOString() : s.cloudSyncedAt,
-      }));
+      const nextSessions = Array.from(sessionMap.values());
+      if (nextSessions.length > 0) {
+        await saveLocalSessions(nextSessions);
+      }
 
+      // 3. Phase 2B.2: Reconcile submissions directly with Firestore (never via /api/sync/reconcile)
+      const submissionMap = new Map<string, StudentSubmission>();
+      [...currentLocalSubs, ...submissions].forEach((s) => {
+        if (s?.id) submissionMap.set(s.id, s);
+      });
+
+      let latestCloudSubs = cloudSubs;
+      let stampedSubs: StudentSubmission[] = [];
+
+      if (auth.currentUser) {
+        const pendingSubIds = new Set(pendingSubSyncs.map((p) => p.submissionId));
+
+        for (const item of pendingSubSyncs) {
+          if (item.action === 'delete') {
+            const delRes = await deleteSubmissionInFirestore(item.submissionId);
+            if (delRes.ok) {
+              await removePendingSubmissionSync(item.submissionId);
+              await deleteLocalSubmission(item.submissionId);
+              submissionMap.delete(item.submissionId);
+              syncedSubsToCloud++;
+            } else {
+              failedSubsCount++;
+              await enqueuePendingSubmissionSync({
+                ...item,
+                attempts: (item.attempts || 0) + 1,
+                lastError: delRes.error,
+              });
+            }
+          } else if (item.payload) {
+            const saveRes = await saveSubmissionToFirestore(item.payload);
+            if (saveRes.ok) {
+              await removePendingSubmissionSync(item.submissionId);
+              await saveLocalSubmission(saveRes.submission);
+              submissionMap.set(saveRes.submission.id, saveRes.submission);
+              syncedSubsToCloud++;
+            } else {
+              failedSubsCount++;
+              const pendingSub: StudentSubmission = {
+                ...saveRes.submission,
+                syncState: 'cloud_pending',
+              };
+              await saveLocalSubmission(pendingSub);
+              await enqueuePendingSubmissionSync({
+                ...item,
+                attempts: (item.attempts || 0) + 1,
+                lastError: saveRes.error,
+              });
+              submissionMap.set(pendingSub.id, pendingSub);
+            }
+          }
+        }
+
+        for (const [subId, sub] of submissionMap.entries()) {
+          if (pendingSubIds.has(subId)) continue;
+          if (sub.syncState === 'synced') continue;
+          const saveRes = await saveSubmissionToFirestore(sub);
+          if (saveRes.ok) {
+            await saveLocalSubmission(saveRes.submission);
+            submissionMap.set(subId, saveRes.submission);
+            syncedSubsToCloud++;
+          } else {
+            failedSubsCount++;
+            const failCls = classifySyncFailure(undefined, saveRes.error);
+            const pendingSub: StudentSubmission = { ...saveRes.submission, syncState: failCls.nextSyncState };
+            await saveLocalSubmission(pendingSub);
+            await enqueuePendingSubmissionSync({
+              submissionId: pendingSub.id,
+              action: 'upsert',
+              teacherEmail,
+              payload: pendingSub,
+              queuedAt: new Date().toISOString(),
+              attempts: 1,
+              lastError: saveRes.error,
+            });
+            submissionMap.set(subId, pendingSub);
+          }
+        }
+
+        // Flush any offline student submissions buffered on this browser
+        for (const qItem of pendingQueue) {
+          const candidateSub: StudentSubmission | null = qItem.payload?.signedSubmission
+            ? qItem.payload.signedSubmission
+            : qItem.payload?.answers && qItem.sessionId
+            ? {
+                id: `${String(qItem.sessionId).toUpperCase().trim()}_${qItem.localQueueId}`,
+                studentName: qItem.studentName || qItem.payload.studentName || 'تلميذ',
+                studentAuthUid: qItem.payload.studentAuthUid || qItem.localQueueId,
+                sessionId: String(qItem.sessionId).toUpperCase().trim(),
+                session_id: String(qItem.sessionId).toUpperCase().trim(),
+                answers: qItem.payload.answers,
+                analysis: qItem.payload.analysis || {
+                  classification: 'فضول معرفي',
+                  metrics: { cognitiveFear: 20, cognitiveCuriosity: 65, shallowThinking: 25, criticalThinking: 55 },
+                  explanation: 'تحليل مرفوع من طابور المتصفح المحلي.',
+                  pedagogicalRecommendation: 'مراجعة الأستاذ عند الاستلام.',
+                },
+                reliabilityIndex:
+                  typeof qItem.payload.reliabilityIndex === 'number' ? qItem.payload.reliabilityIndex : 100,
+                violations: Array.isArray(qItem.payload.violations) ? qItem.payload.violations : [],
+                deliveryChannel: 'offline_requeued',
+                submittedAt: qItem.queuedAt || new Date().toISOString(),
+              }
+            : null;
+          if (candidateSub) {
+            const saveRes = await saveSubmissionToFirestore(candidateSub);
+            if (saveRes.ok) {
+              await removePendingOfflineSubmission(qItem.localQueueId);
+              await saveLocalSubmission(saveRes.submission);
+              submissionMap.set(saveRes.submission.id, saveRes.submission);
+              syncedSubsToCloud++;
+            } else {
+              failedSubsCount++;
+            }
+          }
+        }
+
+        const mergedSessionIds = nextSessions
+          .filter((s) => s.syncState === 'synced' && s.sessionId)
+          .map((s) => s.sessionId);
+        const cloudDetailed = await fetchSubmissionsFromFirestoreDetailed(undefined, mergedSessionIds).catch(
+          () => ({ items: cloudSubs, authoritative: false })
+        );
+        latestCloudSubs = cloudDetailed.authoritative || cloudDetailed.items.length > 0 ? cloudDetailed.items : cloudSubs;
+        setCloudSubs(latestCloudSubs);
+
+        const remainingPending = await getPendingSubmissionSyncs();
+        stampedSubs = mergeSubmissionsPreferringPending(
+          latestCloudSubs,
+          Array.from(submissionMap.values()),
+          remainingPending,
+          { pruneMissingSyncedFromCloud: cloudDetailed.authoritative }
+        );
+      } else {
+        stampedSubs = Array.from(submissionMap.values()).map((s) => ({
+          ...s,
+          syncState: s.syncState || 'local_pending',
+        }));
+      }
+
+      const nowIso = new Date().toISOString();
       await Promise.all([
         saveLocalSubmissions(stampedSubs),
-        saveLocalSessions(reconciledSessions),
         saveSyncSnapshotMeta({
           key: `sync_${teacherEmail}`,
           teacherEmail,
-          lastServerSyncAt: new Date().toISOString(),
-          lastCloudSyncAt: auth.currentUser ? new Date().toISOString() : syncMeta?.lastCloudSyncAt,
+          lastServerSyncAt: nowIso,
+          lastCloudSyncAt: auth.currentUser ? nowIso : syncMeta?.lastCloudSyncAt,
           lastSheetsSyncAt: syncMeta?.lastSheetsSyncAt,
           localCount: stampedSubs.length,
-          serverCount: reconciledSubs.length,
+          serverCount: stampedSubs.length,
           cloudCount: latestCloudSubs.length,
         }),
       ]);
 
-      onDataReconciled(stampedSubs, reconciledSessions);
+      onDataReconciled(stampedSubs, nextSessions);
       await refreshLocalAndHistory();
 
-      onShowToast(
-        auth.currentUser
-          ? `تمت المزامنة الشاملة بنجاح (${reconciledSubs.length} ملف محلي/خادم، و${syncedToCloud} ملف في سحابة غوغل).`
-          : `تمت المزامنة بين التخزين المحلي IndexedDB والخادم (${reconciledSubs.length} ملف). اربط حساب غوغل لتفعيل سحابة Firestore.`
-      );
+      if (failedFormsCount > 0 || failedSessionsCount > 0 || failedSubsCount > 0) {
+        onShowToast(
+          `تمت المزامنة الجزئية: أبقيت العناصر المتعذرة (${failedFormsCount} استمارة، ${failedSessionsCount} جلسة، ${failedSubsCount} مشاركة) بحالة انتظار المزامنة (cloud_pending).`,
+          'error'
+        );
+      } else {
+        onShowToast(
+          auth.currentUser
+            ? `تمت المزامنة السحابية بنجاح (${syncedFormsCount} استمارة، ${syncedSessionsCount} جلسة، ${syncedSubsToCloud} ملف تلميذ في Firestore).`
+            : `تم تحديث التخزين المحلي IndexedDB (${stampedSubs.length} ملف). اربط حساب غوغل للمزامنة مع Firestore.`
+        );
+      }
     } catch (err: any) {
       onShowToast(err.message || 'تعذر إتمام المزامنة اليدوية.', 'error');
     } finally {
@@ -233,7 +517,7 @@ export const DataSyncHub: React.FC<DataSyncHubProps> = ({
     }
   };
 
-  // Manual Pull from Firestore Cloud into Local & Server
+  // Manual Pull from Firestore Cloud directly into IndexedDB
   const handlePullFromCloud = async () => {
     if (!auth.currentUser) {
       onShowToast('يرجى ربط حساب غوغل أولاً لسحب النسخة السحابية من Firestore.', 'error');
@@ -241,37 +525,69 @@ export const DataSyncHub: React.FC<DataSyncHubProps> = ({
     }
     setPullingCloud(true);
     try {
-      const [remoteSubs, remoteSessions, remoteForms] = await Promise.all([
-        fetchSubmissionsFromFirestore(),
-        fetchSessionsFromFirestore(),
-        fetchFormsFromFirestore(teacherEmail),
+      const [remoteSessions, remoteForms, pendingSubSyncs, pendingForms, pendingSessions, localForms, localSessions] =
+        await Promise.all([
+          fetchSessionsFromFirestore(),
+          fetchFormsFromFirestore(teacherEmail),
+          getPendingSubmissionSyncs(),
+          getPendingFormSyncs(),
+          getPendingSessionSyncs(),
+          getLocalForms(teacherEmail),
+          getLocalSessions(teacherEmail),
+        ]);
+
+      const knownSessionIds = Array.from(
+        new Set([
+          ...sessions.map((s) => s.sessionId),
+          ...localSessions.map((s) => s.sessionId),
+          ...remoteSessions.map((s) => s.sessionId),
+        ].filter(Boolean))
+      );
+
+      const remoteSessionIds = remoteSessions.map((s) => s.sessionId).filter(Boolean);
+      const [remoteDetailed, currentLocalSubs] = await Promise.all([
+        fetchSubmissionsFromFirestoreDetailed(undefined, remoteSessionIds),
+        getLocalSubmissions(teacherEmail, knownSessionIds),
       ]);
+      const remoteSubs = remoteDetailed.items;
       setCloudSubs(remoteSubs);
 
-      if (remoteSubs.length > 0 || remoteSessions.length > 0 || remoteForms.length > 0) {
-        const pullHeaders = await getTeacherRequestHeaders(teacherSession?.token, {
-          'Content-Type': 'application/json',
-        });
-        const res = await fetch('/api/sync/reconcile', {
-          method: 'POST',
-          headers: pullHeaders,
-          body: JSON.stringify({
-            email: teacherEmail,
-            role: teacherSession?.role || 'teacher',
-            localSubmissions: remoteSubs,
-            localSessions: remoteSessions,
-            localForms: remoteForms,
-          }),
-        });
-        const data = await res.json();
-        if (res.ok) {
-          const mergedSubs: StudentSubmission[] = data.submissions || remoteSubs;
-          const mergedSessions: DiagnosticSession[] = data.sessions?.length ? data.sessions : remoteSessions;
-          await saveLocalSubmissions(mergedSubs);
-          await saveLocalSessions(mergedSessions);
-          onDataReconciled(mergedSubs, mergedSessions);
+      // Merge forms cleanly preserving pending local changes
+      const pendingFormIds = new Set(pendingForms.map((p) => p.formId));
+      const formMap = new Map(localForms.map((f) => [f.formId, f]));
+      remoteForms.forEach((rf) => {
+        if (!pendingFormIds.has(rf.formId)) {
+          formMap.set(rf.formId, { ...rf, syncState: 'synced' });
         }
-      }
+      });
+      await saveLocalForms(Array.from(formMap.values()));
+
+      // Merge sessions cleanly preserving pending local changes
+      const pendingSessionIds = new Set(
+        pendingSessions.map((p) => String(p.sessionId || '').toUpperCase().trim())
+      );
+      const sessionMap = new Map(
+        localSessions.map((s) => [String(s.sessionId || '').toUpperCase().trim(), s])
+      );
+      remoteSessions.forEach((rs) => {
+        const key = String(rs.sessionId || '').toUpperCase().trim();
+        if (key && !pendingSessionIds.has(key)) {
+          sessionMap.set(key, { ...rs, syncState: 'synced' });
+        }
+      });
+      const mergedSessions = Array.from(sessionMap.values());
+      await saveLocalSessions(mergedSessions);
+
+      // Merge submissions cleanly preserving pending local changes & deletions
+      const mergedSubs = mergeSubmissionsPreferringPending(
+        remoteSubs,
+        currentLocalSubs,
+        pendingSubSyncs,
+        { pruneMissingSyncedFromCloud: remoteDetailed.authoritative }
+      );
+
+      await saveLocalSubmissions(mergedSubs);
+      onDataReconciled(mergedSubs, mergedSessions);
 
       await saveSyncSnapshotMeta({
         key: `sync_${teacherEmail}`,
@@ -279,13 +595,15 @@ export const DataSyncHub: React.FC<DataSyncHubProps> = ({
         lastServerSyncAt: syncMeta?.lastServerSyncAt,
         lastCloudSyncAt: new Date().toISOString(),
         lastSheetsSyncAt: syncMeta?.lastSheetsSyncAt,
-        localCount: Math.max(localSubs.length, remoteSubs.length),
-        serverCount: submissions.length,
+        localCount: mergedSubs.length,
+        serverCount: mergedSubs.length,
         cloudCount: remoteSubs.length,
       });
 
       await refreshLocalAndHistory();
-      onShowToast(`تم استرداد ${remoteSubs.length} ملفاً و${remoteSessions.length} جلسة من سحابة Firestore بنجاح.`);
+      onShowToast(
+        `تم استرداد ${remoteForms.length} استمارة و${remoteSessions.length} جلسة و${remoteSubs.length} ملف تلميذ من Firestore بنجاح.`
+      );
     } catch (err: any) {
       onShowToast(err.message || 'تعذر سحب البيانات من Firestore.', 'error');
     } finally {
@@ -301,8 +619,8 @@ export const DataSyncHub: React.FC<DataSyncHubProps> = ({
       setIsFirebaseConnected(true);
       setGoogleUserEmail(user.email || '');
       setSheetsConnected(hasWorkspaceAccessToken());
-      const remoteSubs = await fetchSubmissionsFromFirestore();
-      setCloudSubs(remoteSubs);
+      const remoteDetailed = await fetchSubmissionsFromFirestoreDetailed();
+      setCloudSubs(remoteDetailed.items);
       onShowToast(`تم ربط حساب غوغل (${user.email}) وتفعيل صلاحية Google Sheets بنجاح.`);
     } catch (err: any) {
       onShowToast(err.message || 'فشل ربط حساب غوغل أو منح إذن Google Sheets.', 'error');
@@ -454,7 +772,7 @@ export const DataSyncHub: React.FC<DataSyncHubProps> = ({
 
         <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-black text-slate-500">2. خادم المنصة (JSON / SSE)</span>
+            <span className="text-xs font-black text-slate-500">2. سجلات الجلسات والمشاركات الحية</span>
             <Database className="w-5 h-5 text-blue-600" />
           </div>
           <div className="text-2xl font-black font-mono text-slate-900">
@@ -476,7 +794,7 @@ export const DataSyncHub: React.FC<DataSyncHubProps> = ({
           <div className="text-2xl font-black font-mono text-slate-900">
             {isFirebaseConnected ? (
               <>
-                {cloudSubs.length || diffSummary.cloudCount}{' '}
+                {cloudSubs.length || submissions.filter((s) => s.syncState === 'synced').length || diffSummary.cloudCount}{' '}
                 <span className="text-xs font-sans font-bold text-slate-500">ملف متزامن سحابياً</span>
               </>
             ) : (

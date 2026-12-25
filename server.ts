@@ -9,7 +9,7 @@ import fs from 'fs';
 import crypto from 'crypto';
 import dotenv from 'dotenv';
 import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
-import { StudentSubmission, ThinkingStyle, Teacher, DiagnosticSession } from './src/types';
+import { StudentSubmission, ThinkingStyle, Teacher, DiagnosticSession, ContactMessage } from './src/types';
 import {
   evaluateAndDispatchSessionNotifications,
   getDefaultTeacherNotificationSettings,
@@ -44,9 +44,33 @@ import {
 } from './src/server/piiGuard';
 import { createRateLimiter } from './src/server/rateLimiter';
 import {
+  fetchFirestoreDocWithToken,
   isAdminActiveViaRest,
   isTeacherActiveViaRest,
 } from './src/server/firestoreRestClient';
+import {
+  buildSessionCodeCandidates,
+  normalizeSessionCodeInput,
+} from './src/lib/sessionCode';
+import {
+  clusterSimilarItems,
+  estimateBase64ByteLength,
+  extractUrlCitationsFromInteraction,
+  rankSemanticResults,
+  validateDocumentUpload,
+  type DecisionChoiceResult,
+  type DecisionNoulResult,
+  type DecisionScoreResult,
+  type QuestionQualityItem,
+  type RubricEvaluationItem,
+  type SemanticSearchCorpusItem,
+} from './src/lib/aiLabHelpers';
+import {
+  buildSecurityHeaders,
+  isOriginAllowedByCors,
+  isPersistentHmacSecretConfigured,
+  parseAllowedCorsOrigins,
+} from './src/server/deploymentConfig';
 
 // Load environmental variables
 dotenv.config();
@@ -54,16 +78,61 @@ dotenv.config();
 const app = express();
 app.set('trust proxy', 1);
 const PORT = Number(process.env.PORT) || 3000;
+const ALLOWED_CORS_ORIGINS = parseAllowedCorsOrigins(process.env.ALLOWED_CORS_ORIGINS);
+
+// Baseline HTTP security headers (iframe-safe: omits X-Frame-Options)
+app.use((req, res, next) => {
+  const isHttps =
+    req.secure ||
+    String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https';
+  const headers = buildSecurityHeaders({
+    includeHsts: isHttps && process.env.NODE_ENV === 'production',
+  });
+  for (const [key, value] of Object.entries(headers)) {
+    res.setHeader(key, value);
+  }
+  next();
+});
+
+// Strict allowlist CORS (never uses wildcard "*" on authenticated endpoints)
+app.use((req, res, next) => {
+  const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+  if (!origin) {
+    return next();
+  }
+  const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  const allowed = isOriginAllowedByCors(origin, ALLOWED_CORS_ORIGINS, requestHost);
+  if (allowed) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Firebase-AppCheck, X-Requested-With');
+    res.setHeader('Access-Control-Max-Age', '600');
+  }
+  if (req.method === 'OPTIONS') {
+    return res.sendStatus(allowed ? 204 : 403);
+  }
+  return next();
+});
 
 let firebaseApiKey = '';
+let firebaseRecaptchaSiteKey = '';
 try {
   const firebaseConfigPath = path.join(process.cwd(), 'firebase-applet-config.json');
   if (fs.existsSync(firebaseConfigPath)) {
     const configData = JSON.parse(fs.readFileSync(firebaseConfigPath, 'utf8'));
     firebaseApiKey = configData.apiKey || '';
+    firebaseRecaptchaSiteKey = String(configData.recaptchaSiteKey || '').trim();
   }
 } catch (err) {
   console.error('Failed to read firebase-applet-config.json:', err);
+}
+
+function isAppCheckRequiredOnMissingHeader(): boolean {
+  if (process.env.REQUIRE_APP_CHECK === 'true') return true;
+  if (process.env.REQUIRE_APP_CHECK === 'false') return false;
+  const configuredSiteKey = String(process.env.VITE_FIREBASE_APP_CHECK_SITE_KEY || '').trim() || firebaseRecaptchaSiteKey;
+  return Boolean(configuredSiteKey);
 }
 
 // Helper to push stats to Firestore (Option A: handled by authenticated client, never unauthenticated server)
@@ -71,14 +140,40 @@ async function syncStatsToFirestore(_statsObj: any) {
   return;
 }
 
-app.use(express.json({ limit: '2mb' }));
+const defaultJsonParser = express.json({ limit: '2mb' });
+app.use((req, res, next) => {
+  if (req.path === '/api/ai/lab/analyze-document') {
+    return next();
+  }
+  return defaultJsonParser(req, res, next);
+});
 app.use(express.urlencoded({ limit: '2mb', extended: true }));
-const distImagesDir = path.join(process.cwd(), 'dist', 'assets', 'images');
-const srcImagesDir = path.join(process.cwd(), 'src', 'assets', 'images');
-if (fs.existsSync(distImagesDir)) {
-  app.use('/src/assets/images', express.static(distImagesDir));
-}
-app.use('/src/assets/images', express.static(srcImagesDir));
+const distImagesDir = path.resolve(process.cwd(), 'dist', 'assets', 'images');
+const srcImagesDir = path.resolve(process.cwd(), 'src', 'assets', 'images');
+const preferDistImages = !Boolean(process.argv[1]?.endsWith('.ts'));
+app.use('/src/assets/images', (req, res, next) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    return next();
+  }
+  try {
+    const decoded = decodeURIComponent(req.path || '');
+    const safeRel = path.normalize(decoded).replace(/^[/\\]+/, '');
+    if (!safeRel || safeRel === '.' || safeRel.includes('..')) {
+      return next();
+    }
+    const searchDirs = preferDistImages ? [distImagesDir, srcImagesDir] : [srcImagesDir, distImagesDir];
+    for (const baseDir of searchDirs) {
+      const candidate = path.resolve(baseDir, safeRel);
+      if (!candidate.startsWith(baseDir + path.sep)) continue;
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return res.sendFile(candidate);
+      }
+    }
+    return next();
+  } catch {
+    return next();
+  }
+});
 
 function resolveDataDir(): string {
   return process.env.PHILOSCAN_DATA_DIR
@@ -92,6 +187,7 @@ const getReportsFile = () => path.join(resolveDataDir(), 'reports.json');
 const getLandingPageFile = () => path.join(resolveDataDir(), 'landing_page.json');
 const getFormsFile = () => path.join(resolveDataDir(), 'forms.json');
 const getMonitoringFile = () => path.join(resolveDataDir(), 'monitoring.json');
+const getContactMessagesFile = () => path.join(resolveDataDir(), 'contact_messages.json');
 
 // Pre-seeded demo account elements
 const INITIAL_SEED_TEACHERS: Teacher[] = [
@@ -323,6 +419,10 @@ function ensureDataFilesExist() {
   if (!fs.existsSync(formsFile)) {
     fs.writeFileSync(formsFile, JSON.stringify([], null, 2), 'utf-8');
   }
+  const contactMessagesFile = getContactMessagesFile();
+  if (!fs.existsSync(contactMessagesFile)) {
+    fs.writeFileSync(contactMessagesFile, JSON.stringify([], null, 2), 'utf-8');
+  }
 }
 
 let submissionsWriteQueue: Promise<any> = Promise.resolve();
@@ -330,6 +430,7 @@ let sessionsWriteQueue: Promise<any> = Promise.resolve();
 let teachersWriteQueue: Promise<any> = Promise.resolve();
 let reportsWriteQueue: Promise<any> = Promise.resolve();
 let formsWriteQueue: Promise<any> = Promise.resolve();
+let contactMessagesWriteQueue: Promise<any> = Promise.resolve();
 
 export interface UserReport {
   id: string; // e.g. "REP-1001"
@@ -377,6 +478,42 @@ async function saveReports(data: UserReport[]): Promise<void> {
   await nextTicket;
 }
 
+async function loadContactMessages(): Promise<ContactMessage[]> {
+  ensureDataFilesExist();
+  try {
+    const file = getContactMessagesFile();
+    if (fs.existsSync(file)) {
+      const data = await fs.promises.readFile(file, 'utf-8');
+      const parsed = JSON.parse(data);
+      return Array.isArray(parsed) ? parsed : [];
+    }
+  } catch (err) {
+    console.error('Error loading contact messages asynchronously:', err);
+  }
+  return [];
+}
+
+async function saveContactMessages(data: ContactMessage[]): Promise<void> {
+  ensureDataFilesExist();
+  const nextTicket = contactMessagesWriteQueue
+    .then(async () => {
+      try {
+        const target = getContactMessagesFile();
+        const tempFile = target + '.tmp';
+        await fs.promises.writeFile(tempFile, JSON.stringify(data, null, 2), 'utf-8');
+        await fs.promises.rename(tempFile, target);
+      } catch (err) {
+        console.error('Error saving contact messages asynchronously:', err);
+        throw err;
+      }
+    })
+    .catch((err) => {
+      console.error('Recovered contact messages write queue error:', err);
+    });
+  contactMessagesWriteQueue = nextTicket;
+  await nextTicket;
+}
+
 // ==================== ADMINISTRATIVE MIDDLEWARE & SECURITY REGISTRY ====================
 
 export interface SecurityVerificationHooks {
@@ -384,18 +521,43 @@ export interface SecurityVerificationHooks {
   verifyAppCheck?: (tokenHeader: string | undefined | null) => Promise<VerifiedAppCheckResult>;
   checkTeacherActive?: (uid: string, idToken: string) => Promise<{ exists: boolean; isDisabled: boolean }>;
   checkAdminActive?: (uid: string, email: string, emailVerified: boolean, idToken: string) => Promise<boolean>;
+  fetchFirestoreDoc?: (
+    docPath: string,
+    idToken?: string | null
+  ) => Promise<{ ok: boolean; status: number; data?: Record<string, any> | null; error?: string }>;
+  getGeminiClient?: () => GoogleGenAI | null;
+  generateContent?: (client: any, args: any) => Promise<any>;
+  sendEmail?: typeof sendPedagogicalEmail;
+  sendWhatsApp?: typeof sendPedagogicalWhatsApp;
 }
 
 const defaultHooks: SecurityVerificationHooks = {
   verifyIdToken: (token) => verifyFirebaseIdToken(token),
-  verifyAppCheck: (tokenHeader) => verifyAppCheckToken(tokenHeader),
+  verifyAppCheck: async (tokenHeader) => {
+    const clean = typeof tokenHeader === 'string' ? tokenHeader.trim() : '';
+    if (!clean && !isAppCheckRequiredOnMissingHeader()) {
+      return { valid: true, bypassedInDev: true };
+    }
+    return verifyAppCheckToken(tokenHeader, {
+      allowMissingInDev: process.env.ALLOW_MISSING_APP_CHECK_IN_DEV !== 'false',
+    });
+  },
   checkTeacherActive: (uid, idToken) => isTeacherActiveViaRest(uid, idToken),
   checkAdminActive: (uid, email, emailVerified, idToken) => isAdminActiveViaRest(uid, email, emailVerified, idToken),
+  fetchFirestoreDoc: (docPath, idToken) => fetchFirestoreDocWithToken(docPath, idToken),
+  getGeminiClient: () => getGeminiClient(),
+  generateContent: (client, args) => generateContentWithRetry(client, args),
+  sendEmail: (params) => sendPedagogicalEmail(params),
+  sendWhatsApp: (params) => sendPedagogicalWhatsApp(params),
 };
 
 let activeSecurityHooks: SecurityVerificationHooks = { ...defaultHooks };
 
 export function setSecurityTestHooks(hooks: Partial<SecurityVerificationHooks>): void {
+  // Phase B0.4.1: Block overriding security hooks in production environments.
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('Security test hooks cannot be overridden in production.');
+  }
   activeSecurityHooks = { ...defaultHooks, ...hooks };
 }
 
@@ -409,11 +571,16 @@ function getTokenSigningKey(): string {
   return getAnalysisHmacKey();
 }
 
+function isAdminSecretConfigured(): boolean {
+  const configured = (process.env.ADMIN_SECRET_KEY || '').trim();
+  return Boolean(configured && configured !== 'REPLACE_WITH_STRONG_ADMIN_SECRET' && configured.length >= 8);
+}
+
 function isValidAdminSecret(secret?: string): boolean {
   if (!secret || typeof secret !== 'string') return false;
   const trimmed = secret.trim();
   const configured = (process.env.ADMIN_SECRET_KEY || '').trim();
-  if (!configured || configured === 'REPLACE_WITH_STRONG_ADMIN_SECRET' || configured.length < 8) {
+  if (!isAdminSecretConfigured()) {
     return false;
   }
   const actualHash = crypto.createHash('sha256').update(trimmed, 'utf8').digest();
@@ -510,12 +677,92 @@ function verifyAdminToken(token: unknown): { uid: string; email: string } | null
   }
 }
 
+const GUEST_STUDENT_UID_RE = /^stu_g_[a-f0-9]{16,40}$/;
+
+const STUDENT_GUEST_TOKEN_PURPOSE = 'student_guest_session';
+
+function issueStudentGuestToken(uid: string, sessionId: string): { token: string; expiresAtMs: number } {
+  const expiresAtMs = Date.now() + 6 * 60 * 60 * 1000;
+  const payload = Buffer.from(
+    JSON.stringify({
+      role: 'student_guest',
+      purpose: STUDENT_GUEST_TOKEN_PURPOSE,
+      uid,
+      sessionId: sessionId.toUpperCase().trim(),
+      exp: expiresAtMs,
+      nonce: crypto.randomBytes(12).toString('hex'),
+    })
+  ).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getTokenSigningKey())
+    .update(payload)
+    .digest('base64url');
+  return {
+    token: `ps_stu_${payload}.${sig}`,
+    expiresAtMs,
+  };
+}
+
+function verifyStudentGuestToken(
+  token: unknown,
+  expectedSessionId?: string
+): { uid: string; sessionId: string; expiresAtMs: number } | null {
+  if (!token || typeof token !== 'string') return null;
+  const clean = token.trim();
+  if (!clean.startsWith('ps_stu_')) return null;
+
+  const raw = clean.slice('ps_stu_'.length);
+  const dotIdx = raw.indexOf('.');
+  if (dotIdx === -1) return null;
+
+  const payload = raw.slice(0, dotIdx);
+  const sig = raw.slice(dotIdx + 1);
+  if (!payload || !sig) return null;
+
+  try {
+    const expectedSig = crypto
+      .createHmac('sha256', getTokenSigningKey())
+      .update(payload)
+      .digest('base64url');
+    const sigBuf = Buffer.from(sig);
+    const expBuf = Buffer.from(expectedSig);
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      return null;
+    }
+    const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    if (
+      decoded.role !== 'student_guest' ||
+      decoded.purpose !== STUDENT_GUEST_TOKEN_PURPOSE ||
+      typeof decoded.uid !== 'string' ||
+      !GUEST_STUDENT_UID_RE.test(decoded.uid) ||
+      typeof decoded.sessionId !== 'string' ||
+      !decoded.exp ||
+      Number(decoded.exp) < Date.now()
+    ) {
+      return null;
+    }
+    const tokenSessId = decoded.sessionId.toUpperCase().trim();
+    const targetSessId = expectedSessionId ? expectedSessionId.toUpperCase().trim() : '';
+    if (!tokenSessId || tokenSessId === 'PUBLIC' || (targetSessId && tokenSessId !== targetSessId)) {
+      return null;
+    }
+    return {
+      uid: decoded.uid,
+      sessionId: tokenSessId,
+      expiresAtMs: Number(decoded.exp),
+    };
+  } catch {
+    return null;
+  }
+}
+
 function extractBearerToken(req: any): string {
   const authHeader = String(req.headers['authorization'] || '');
   const bearer = authHeader.replace(/^Bearer\s+/i, '').trim();
   return (
     bearer ||
     String(req.headers['x-firebase-id-token'] || '').trim() ||
+    String(req.headers['x-student-guest-token'] || '').trim() ||
     String(req.headers['x-admin-token'] || '').trim()
   );
 }
@@ -531,25 +778,34 @@ function isAdminAuthorizedSync(req: any): boolean {
   return isValidAdminSecret(adminSecret);
 }
 
-async function resolveFirebaseAdminActor(req: any): Promise<{ role: 'admin'; uid: string; email: string } | null> {
-  const syncSecret = extractAdminSecretHeader(req);
-  if (isValidAdminSecret(syncSecret)) {
-    return { role: 'admin', uid: 'TCH-ADMIN', email: 'phillofikr@gmail.com' };
-  }
+async function resolveFirebaseAdminActor(
+  req: any
+): Promise<{ role: 'admin'; uid: string; email: string; firebaseIdToken?: string } | null> {
+  // 1. Authoritative check: verified Firebase ID token checked against /admins/{uid}
   const token = extractBearerToken(req);
-  const decodedAdmin = verifyAdminToken(token);
-  if (decodedAdmin) {
-    return { role: 'admin', uid: decodedAdmin.uid, email: decodedAdmin.email };
-  }
   if (token && token.split('.').length === 3) {
     const fbUser = await (activeSecurityHooks.verifyIdToken || defaultHooks.verifyIdToken)!(token);
     if (fbUser && !fbUser.isAnonymous && fbUser.emailVerified && fbUser.email) {
       const checkFn = activeSecurityHooks.checkAdminActive || defaultHooks.checkAdminActive!;
       const ok = await checkFn(fbUser.uid, fbUser.email, fbUser.emailVerified, token);
       if (ok) {
-        return { role: 'admin', uid: fbUser.uid, email: fbUser.email };
+        return { role: 'admin', uid: fbUser.uid, email: fbUser.email, firebaseIdToken: token };
       }
+      // Explicitly fail closed if a verified Firebase token failed the active admin check
+      return null;
     }
+  }
+  // 2. TRANSITIONAL_ADMIN_SESSION_FALLBACK: retained strictly to avoid locking out active
+  //    server-issued admin sessions/secrets before /admins/{uid} migration is verified.
+  //    Never trusts client-supplied `isAdmin` flags or bare email headers, and intentionally
+  //    does NOT attach a firebaseIdToken for resource-ownership verification routes.
+  const syncSecret = extractAdminSecretHeader(req);
+  if (isValidAdminSecret(syncSecret)) {
+    return { role: 'admin', uid: 'TCH-ADMIN', email: 'phillofikr@gmail.com' };
+  }
+  const decodedAdmin = verifyAdminToken(token);
+  if (decodedAdmin) {
+    return { role: 'admin', uid: decodedAdmin.uid, email: decodedAdmin.email };
   }
   return null;
 }
@@ -563,6 +819,7 @@ async function requireAdminAuth(req: any, res: any, next: any) {
         uid: adminActor.uid,
         teacherId: adminActor.uid,
         email: adminActor.email,
+        ...(adminActor.firebaseIdToken ? { firebaseIdToken: adminActor.firebaseIdToken } : {}),
       };
       return next();
     }
@@ -583,6 +840,7 @@ async function requireTeacherOrAdminAuth(req: any, res: any, next: any) {
         uid: adminActor.uid,
         teacherId: adminActor.uid,
         email: adminActor.email,
+        ...(adminActor.firebaseIdToken ? { firebaseIdToken: adminActor.firebaseIdToken } : {}),
       };
       return next();
     }
@@ -634,9 +892,34 @@ async function requireStudentAppCheckAndAuth(req: any, res: any, next: any) {
   }
 
   const token = extractBearerToken(req);
-  if (!token || token.split('.').length !== 3) {
+  if (!token) {
     return res.status(401).json({
-      error: 'يرجى تفعيل جلسة التلميذ المؤمنة (Firebase Anonymous Auth) قبل الإرسال.'
+      error: 'يرجى تفعيل جلسة التلميذ المؤمنة قبل الإرسال.'
+    });
+  }
+
+  if (token.startsWith('ps_stu_')) {
+    const requestedSessionId = String(req.body?.sessionId || req.params?.id || '').toUpperCase().trim();
+    const guestActor = verifyStudentGuestToken(token, requestedSessionId || undefined);
+    if (!guestActor) {
+      return res.status(401).json({
+        error: 'رمز جلسة التلميذ غير صالح أو منتهي الصلاحية.'
+      });
+    }
+    req.studentActor = {
+      uid: guestActor.uid,
+      isAnonymous: true,
+      isGuestSession: true,
+      sessionId: guestActor.sessionId,
+      email: '',
+      firebaseIdToken: null,
+    };
+    return next();
+  }
+
+  if (token.split('.').length !== 3) {
+    return res.status(401).json({
+      error: 'تعذر التحقق من جلسة التلميذ المؤمنة. يرجى إعادة المحاولة.'
     });
   }
 
@@ -651,6 +934,7 @@ async function requireStudentAppCheckAndAuth(req: any, res: any, next: any) {
     uid: fbUser.uid,
     isAnonymous: fbUser.isAnonymous,
     email: fbUser.email,
+    firebaseIdToken: token,
   };
   return next();
 }
@@ -674,13 +958,33 @@ const authRateLimiter = createRateLimiter({
   maxPerIp: 20,
 });
 
+// Phase B0.4: Shared in-memory per-process rate limiter across test-email and test-whatsapp.
+// Limitation: Stored in process memory only (not distributed or persistent across restarts/instances).
+const messagingRateLimiter = createRateLimiter({
+  keyPrefix: 'messaging',
+  windowMs: 60 * 60 * 1000,
+  maxPerIp: 10,
+  maxPerUid: 3,
+});
+
 function isActorOwnerOfRecord(actor: any, record: { teacherId?: string; teacher_id?: string; teacherEmail?: string; teacher_email?: string }): boolean {
-  if (!actor) return false;
-  if (actor.role === 'admin') return true;
+  if (!actor || !record) return false;
+  // Phase B0.4: Never grant implicit ownership to platform admin role.
+  // If the record carries a non-empty UID/teacherId, it MUST strictly match actor.uid
+  // (email match must NOT override a UID conflict).
   const recUid = String(record.teacherId || record.teacher_id || '').trim();
   const recEmail = String(record.teacherEmail || record.teacher_email || '').toLowerCase().trim();
-  if (recUid && actor.uid && recUid === actor.uid) return true;
-  if (recEmail && actor.email && recEmail === actor.email.toLowerCase().trim()) return true;
+  const actorUid = String(actor.uid || '').trim();
+  const actorEmail = String(actor.email || '').toLowerCase().trim();
+
+  if (recUid) {
+    return Boolean(actorUid && recUid === actorUid);
+  }
+
+  // Legacy compatibility fallback only when the record has no UID/teacherId.
+  if (recEmail && actorEmail) {
+    return recEmail === actorEmail;
+  }
   return false;
 }
 
@@ -891,32 +1195,68 @@ function broadcastRealtimeEvent(
     const bucket = sseClients.get(teacherEmail.trim().toLowerCase());
     if (bucket) bucket.forEach((r) => targets.add(r));
   }
-  const adminBucket = sseClients.get('__admin__');
-  if (adminBucket) adminBucket.forEach((r) => targets.add(r));
 
   targets.forEach((clientRes) => sendSsePacket(clientRes, eventName, payload));
 }
 
-// Lazy Initialize Gemini API SDK Client
+// Lazy Initialize Gemini API SDK Client (respecting dynamic env changes)
 let aiClient: GoogleGenAI | null = null;
+let cachedGeminiApiKey: string | null = null;
+const geminiQuotaCooldownByKey = new Map<string, number>();
+const GEMINI_QUOTA_COOLDOWN_MS = 15000;
+
+function getActiveGeminiKeyFingerprint(): string {
+  const apiKey = String(process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') return 'none';
+  return apiKey.slice(0, 12);
+}
+
 function getGeminiClient(): GoogleGenAI | null {
-  if (!aiClient) {
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (apiKey && apiKey !== "MY_GEMINI_API_KEY" && apiKey.trim() !== "") {
-      aiClient = new GoogleGenAI({
-        apiKey: apiKey,
-        httpOptions: {
-          headers: {
-            'User-Agent': 'aistudio-build',
-          }
-        }
-      });
-      console.log('Gemini AI Client successfully initialized server-side.');
-    } else {
-      console.warn('GEMINI_API_KEY is not defined or is placeholder. Falling back to deterministic analysis.');
-    }
+  const apiKey = String(process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+    aiClient = null;
+    cachedGeminiApiKey = null;
+    return null;
+  }
+  if (!aiClient || cachedGeminiApiKey !== apiKey) {
+    aiClient = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+    cachedGeminiApiKey = apiKey;
+    console.log('Gemini AI Client successfully initialized server-side.');
   }
   return aiClient;
+}
+
+// Dedicated v1beta client for Gemini Decisions API (never mutates shared v1 client)
+let decisionsAiClient: GoogleGenAI | null = null;
+let cachedDecisionsApiKey: string | null = null;
+
+function getDecisionsGeminiClient(): GoogleGenAI | null {
+  const apiKey = String(process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+    decisionsAiClient = null;
+    cachedDecisionsApiKey = null;
+    return null;
+  }
+  if (!decisionsAiClient || cachedDecisionsApiKey !== apiKey) {
+    decisionsAiClient = new GoogleGenAI({
+      apiKey,
+      apiVersion: 'v1beta',
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+    cachedDecisionsApiKey = apiKey;
+  }
+  return decisionsAiClient;
 }
 
 // ==================== DEEP DIAGNOSTIC ENRICHMENT ENGINE ====================
@@ -1486,14 +1826,38 @@ function performRuleBasedAnalysis(answers: any) {
   };
 }
 
-// Robust helper to query Gemini with per-attempt timeout, exponential backoff & fast fallback on demand spikes
+function isGeminiQuotaExhaustedError(error: any): boolean {
+  const status = error?.status;
+  const message = String(error?.message || '');
+  const lowerMsg = message.toLowerCase();
+  return (
+    status === 429 ||
+    message.includes('RESOURCE_EXHAUSTED') ||
+    message.includes('429') ||
+    lowerMsg.includes('quota') ||
+    lowerMsg.includes('rate limit')
+  );
+}
+
+// Robust helper to query Gemini with per-attempt timeout, exponential backoff & instant fail-fast on 429 quota exhaustion
 async function generateContentWithRetry(
   client: GoogleGenAI,
   params: any,
   retries = 3,
   initialDelay = 600,
-  attemptTimeoutMs = 13000
+  attemptTimeoutMs = 13000,
+  options?: { failFastOnQuotaCooldown?: boolean; cooldownKey?: string }
 ): Promise<any> {
+  const cooldownKey = options?.cooldownKey || getActiveGeminiKeyFingerprint();
+  if (options?.failFastOnQuotaCooldown) {
+    const until = geminiQuotaCooldownByKey.get(cooldownKey) || 0;
+    if (until > Date.now()) {
+      const cooldownErr: any = new Error('Gemini quota cooldown active (429 RESOURCE_EXHAUSTED)');
+      cooldownErr.status = 429;
+      throw cooldownErr;
+    }
+  }
+
   let delay = initialDelay;
   let lastError: any;
   let forceFallback = false;
@@ -1527,17 +1891,22 @@ async function generateContentWithRetry(
       const status = error?.status;
       const message = String(error?.message || '');
       const lowerMsg = message.toLowerCase();
+
+      // Instant fallback on 429 / RESOURCE_EXHAUSTED quota limits: never sleep or stall on secondary model
+      if (isGeminiQuotaExhaustedError(error)) {
+        geminiQuotaCooldownByKey.set(cooldownKey, Date.now() + GEMINI_QUOTA_COOLDOWN_MS);
+        console.warn(`Gemini quota exhausted (429 RESOURCE_EXHAUSTED). Short-circuiting immediately: ${message}`);
+        throw error;
+      }
+
       const isTimeout = lowerMsg.includes('timed out') || lowerMsg.includes('timeout');
       const isTransient =
         isTimeout ||
         status === 503 ||
-        status === 429 ||
         message.includes('503') ||
-        message.includes('429') ||
         lowerMsg.includes('unavailable') ||
         lowerMsg.includes('demand') ||
-        lowerMsg.includes('overloaded') ||
-        lowerMsg.includes('rate limit');
+        lowerMsg.includes('overloaded');
 
       if (isTimeout && requestedModel === PRIMARY_FREE_GEMINI_MODEL) {
         forceFallback = true;
@@ -1585,9 +1954,13 @@ function mapGeminiErrorResponse(err: any, fallbackMessage: string) {
 }
 
 // AI Integration API Route Handler
-async function performAIBasedAnalysis(rawAnswers: any) {
+async function performAIBasedAnalysis(
+  rawAnswers: any,
+  options?: { clientOverride?: GoogleGenAI | null; cooldownKey?: string }
+) {
   const baseline = performRuleBasedAnalysis(rawAnswers);
-  const client = getGeminiClient();
+  const client =
+    options && 'clientOverride' in options ? options.clientOverride : getGeminiClient();
 
   if (!client) {
     return baseline; // Offline/no-key fallback
@@ -1634,28 +2007,38 @@ async function performAIBasedAnalysis(rawAnswers: any) {
   "pedagogicalRecommendation": "<توصية تربوية عملية إجرائية واحدة للأستاذ>"
 }`;
 
-    // Use Promise.race to guarantee we do not block for more than 15000ms
-    const geminiCall = generateContentWithRetry(client, {
-      model: PRIMARY_FREE_GEMINI_MODEL,
-      contents: prompt,
-      config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            cognitiveFear: { type: Type.INTEGER, description: 'Cognitive fear metric between 0 and 100' },
-            cognitiveCuriosity: { type: Type.INTEGER, description: 'Cognitive curiosity metric between 0 and 100' },
-            shallowThinking: { type: Type.INTEGER, description: 'Shallow thinking metric between 0 and 100' },
-            criticalThinking: { type: Type.INTEGER, description: 'Critical thinking metric between 0 and 100' },
-            classification: { type: Type.STRING, description: 'Must be exactly: خوف معرفي, فضول معرفي, تفكير سطحي, or تفكير نقدي' },
-            explanation: { type: Type.STRING, description: 'Brief 2-line pedagogical explanation' },
-            pedagogicalRecommendation: { type: Type.STRING, description: 'One actionable pedagogical classroom recommendation' }
-          },
-          required: ['cognitiveFear', 'cognitiveCuriosity', 'shallowThinking', 'criticalThinking', 'classification', 'explanation', 'pedagogicalRecommendation']
+    // Use Promise.race and failFastOnQuotaCooldown to guarantee instant heuristic fallback on 429
+    const geminiCall = generateContentWithRetry(
+      client,
+      {
+        model: PRIMARY_FREE_GEMINI_MODEL,
+        contents: prompt,
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              cognitiveFear: { type: Type.INTEGER, description: 'Cognitive fear metric between 0 and 100' },
+              cognitiveCuriosity: { type: Type.INTEGER, description: 'Cognitive curiosity metric between 0 and 100' },
+              shallowThinking: { type: Type.INTEGER, description: 'Shallow thinking metric between 0 and 100' },
+              criticalThinking: { type: Type.INTEGER, description: 'Critical thinking metric between 0 and 100' },
+              classification: { type: Type.STRING, description: 'Must be exactly: خوف معرفي, فضول معرفي, تفكير سطحي, or تفكير نقدي' },
+              explanation: { type: Type.STRING, description: 'Brief 2-line pedagogical explanation' },
+              pedagogicalRecommendation: { type: Type.STRING, description: 'One actionable pedagogical classroom recommendation' }
+            },
+            required: ['cognitiveFear', 'cognitiveCuriosity', 'shallowThinking', 'criticalThinking', 'classification', 'explanation', 'pedagogicalRecommendation']
+          }
         }
+      },
+      3,
+      600,
+      13000,
+      {
+        failFastOnQuotaCooldown: true,
+        ...(options?.cooldownKey ? { cooldownKey: options.cooldownKey } : {}),
       }
-    });
+    );
 
     const timeoutPromise = new Promise((_, reject) => {
       setTimeout(() => reject(new Error('AI analysis timed out (Timeout 24000ms)')), 24000);
@@ -1758,8 +2141,14 @@ app.post('/api/teacher/login', authRateLimiter, async (req, res) => {
       }
 
       if (!isSecretOk && !isFirebaseVerified) {
+        const secretProvided = typeof adminSecret === 'string' && adminSecret.trim().length > 0;
+        const secretConfigured = isAdminSecretConfigured();
         return res.status(401).json({
-          error: 'ليس لديك صلاحية الوصول إلى لوحة إدارة فِيلوسكان.',
+          error:
+            secretProvided && !secretConfigured
+              ? 'الدخول بالرمز السري غير مفعّل في إعدادات الخادم (ADMIN_SECRET_KEY). يرجى تسجيل الدخول مباشرة بحساب Google المرخص للمدير (phillofikr@gmail.com).'
+              : 'ليس لديك صلاحية الوصول إلى لوحة إدارة فِيلوسكان.',
+          adminSecretConfigured: secretConfigured,
         });
       }
 
@@ -1876,11 +2265,13 @@ app.post('/api/teacher/login', authRateLimiter, async (req, res) => {
   }
 });
 
-// Create new session (Authenticated active teacher or admin only)
+// Create or mirror session (Authenticated active teacher or admin only)
 app.post('/api/sessions', requireTeacherOrAdminAuth, async (req: any, res) => {
   try {
     const actor = req.authActor;
     const {
+      sessionId: requestedSessionId,
+      ownerRef: requestedOwnerRef,
       institution,
       province,
       level,
@@ -1891,24 +2282,26 @@ app.post('/api/sessions', requireTeacherOrAdminAuth, async (req: any, res) => {
       formTitle,
       supervisedMode,
       questions,
+      isFrozen,
+      isActive,
+      createdAt,
     } = req.body || {};
-    if (!institution || !province || !level || !stream || !classNumber || !title) {
+    const hasExplicitMirrorId =
+      requestedSessionId !== undefined &&
+      requestedSessionId !== null &&
+      String(requestedSessionId).trim() !== '';
+    const resolvedTitle = String(title || requestedSessionId || '').trim();
+    const resolvedInstitution = String(institution || (hasExplicitMirrorId ? 'المؤسسة التعليمية' : '')).trim();
+    const resolvedProvince = String(province || (hasExplicitMirrorId ? 'المغرب' : '')).trim();
+    const resolvedLevel = String(level || (hasExplicitMirrorId ? 'جذع مشترك' : '')).trim();
+    const resolvedStream = String(stream || (hasExplicitMirrorId ? 'الآداب والعلوم الإنسانية' : '')).trim();
+    const resolvedClassNumber = String(classNumber || (hasExplicitMirrorId ? '1' : '')).trim();
+
+    if (!resolvedInstitution || !resolvedProvince || !resolvedLevel || !resolvedStream || !resolvedClassNumber || !resolvedTitle) {
       return res.status(400).json({ error: 'جميع حقول الجلسة مطلوبة لإنشاء المعرف الفريد.' });
     }
 
     const sessions = await loadSessions();
-
-    // Generate unique Session ID (e.g. PS-8KX4Q2)
-    let sessionId = '';
-    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
-    let exists = true;
-    while (exists) {
-      sessionId = 'PS-';
-      for (let i = 0; i < 6; i++) {
-        sessionId += chars.charAt(Math.floor(Math.random() * chars.length));
-      }
-      exists = sessions.some((s) => s.sessionId === sessionId);
-    }
 
     let resolvedQuestions = Array.isArray(questions) ? questions : undefined;
     if (!resolvedQuestions && formId && formId !== 'official-perceptions') {
@@ -1919,25 +2312,92 @@ app.post('/api/sessions', requireTeacherOrAdminAuth, async (req: any, res) => {
       }
     }
 
-    const ownerRef = `own_${crypto.randomBytes(16).toString('hex')}`;
+    let sessionId = '';
+    if (requestedSessionId !== undefined && requestedSessionId !== null && String(requestedSessionId).trim() !== '') {
+      const normalized = normalizeSessionCodeInput(String(requestedSessionId));
+      if (!normalized || normalized === 'PUBLIC' || !/^[A-Z0-9_-]{3,64}$/.test(normalized)) {
+        return res.status(400).json({ error: 'صيغة رمز الجلسة المطلوب غير صالحة.' });
+      }
+      const existingIdx = sessions.findIndex((s) => s.sessionId.toUpperCase() === normalized);
+      if (existingIdx !== -1) {
+        const existing = sessions[existingIdx];
+        if (!isActorOwnerOfRecord(actor, existing)) {
+          return res.status(409).json({ error: 'رمز الجلسة مستخدم مسبقاً.' });
+        }
+        const mirroredOwnerRef =
+          requestedOwnerRef === ''
+            ? ''
+            : typeof requestedOwnerRef === 'string' && /^own_[a-f0-9]{32}$/.test(requestedOwnerRef.trim())
+            ? requestedOwnerRef.trim()
+            : existing.ownerRef || '';
+        const updatedSession: DiagnosticSession = {
+          ...existing,
+          ownerRef: mirroredOwnerRef,
+          institution: resolvedInstitution,
+          level: resolvedLevel,
+          stream: resolvedStream,
+          classNumber: resolvedClassNumber,
+          title: resolvedTitle,
+          province: resolvedProvince,
+          formId: formId || existing.formId || 'official-perceptions',
+          formTitle: formTitle || existing.formTitle || 'تشخيص التصورات حول الفلسفة',
+          questions: resolvedQuestions ?? existing.questions,
+          supervisedMode: supervisedMode !== undefined ? !!supervisedMode : existing.supervisedMode,
+          isFrozen: isFrozen !== undefined ? Boolean(isFrozen) : Boolean(existing.isFrozen),
+          isActive:
+            isActive !== undefined
+              ? Boolean(isActive)
+              : isFrozen !== undefined
+              ? !Boolean(isFrozen)
+              : existing.isActive !== false,
+        };
+        sessions[existingIdx] = updatedSession;
+        await saveSessions(sessions);
+        return res.json({ success: true, session: updatedSession, mirrored: true });
+      }
+      sessionId = normalized;
+    } else {
+      // Generate unique Session ID (e.g. PS-8KX4Q2)
+      const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+      let exists = true;
+      while (exists) {
+        sessionId = 'PS-';
+        for (let i = 0; i < 6; i++) {
+          sessionId += chars.charAt(Math.floor(Math.random() * chars.length));
+        }
+        exists = sessions.some((s) => s.sessionId.toUpperCase() === sessionId);
+      }
+    }
+
+    const ownerRef =
+      requestedOwnerRef === ''
+        ? ''
+        : typeof requestedOwnerRef === 'string' && /^own_[a-f0-9]{32}$/.test(requestedOwnerRef.trim())
+        ? requestedOwnerRef.trim()
+        : `own_${crypto.randomBytes(16).toString('hex')}`;
+    const resolvedFrozen = Boolean(isFrozen);
+    const resolvedActive = isActive !== undefined ? Boolean(isActive) : !resolvedFrozen;
     const newSession: DiagnosticSession = {
       sessionId,
       ownerRef,
       teacherId: actor.uid,
       teacherEmail: actor.email,
-      institution: String(institution).trim(),
-      level,
-      stream,
-      classNumber: String(classNumber).trim(),
-      title: String(title).trim(),
-      province: String(province).trim(),
-      createdAt: new Date().toISOString(),
+      institution: resolvedInstitution,
+      level: resolvedLevel,
+      stream: resolvedStream,
+      classNumber: resolvedClassNumber,
+      title: resolvedTitle,
+      province: resolvedProvince,
+      createdAt:
+        typeof createdAt === 'string' && !Number.isNaN(Date.parse(createdAt))
+          ? createdAt
+          : new Date().toISOString(),
       formId: formId || 'official-perceptions',
       formTitle: formTitle || 'تشخيص التصورات حول الفلسفة',
       questions: resolvedQuestions,
       supervisedMode: supervisedMode !== undefined ? !!supervisedMode : true,
-      isFrozen: false,
-      isActive: true,
+      isFrozen: resolvedFrozen,
+      isActive: resolvedActive,
     };
 
     sessions.push(newSession);
@@ -1950,32 +2410,11 @@ app.post('/api/sessions', requireTeacherOrAdminAuth, async (req: any, res) => {
   }
 });
 
-// Retrieve sessions with verified RBAC filters
+// Retrieve sessions with verified RBAC filters (Phase B0: strictly owner-scoped even for platform admins)
 app.get('/api/sessions', requireTeacherOrAdminAuth, async (req: any, res) => {
   try {
     const actor = req.authActor;
     const sessions = await loadSessions();
-    const teachers = await loadTeachers();
-
-    if (actor.role === 'admin') {
-      const enriched = sessions.map((s) => {
-        const teacher = teachers.find(
-          (t) =>
-            t.id === s.teacherId ||
-            t.uid === s.teacherId ||
-            t.email.toLowerCase() === s.teacherEmail.toLowerCase()
-        );
-        return {
-          ...s,
-          teacherName: teacher ? teacher.fullName : 'أستاذ موجه',
-        };
-      });
-      return res.json({
-        sessions: enriched.sort(
-          (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-        ),
-      });
-    }
 
     const mySessions = sessions.filter((s) => isActorOwnerOfRecord(actor, s));
     res.json({
@@ -1991,9 +2430,48 @@ app.get('/api/sessions', requireTeacherOrAdminAuth, async (req: any, res) => {
 // Get single session sanitized public metadata (NEVER leaks teacherId/teacherEmail/customWeights)
 app.get('/api/sessions/:id', publicReadRateLimiter, async (req, res) => {
   try {
-    const { id } = req.params;
+    const candidates = buildSessionCodeCandidates(req.params.id || '');
+    if (candidates.length === 0) {
+      return res.status(400).json({ error: 'صيغة رمز الجلسة غير صالحة.' });
+    }
+
     const sessions = await loadSessions();
-    const session = sessions.find((s) => s.sessionId.toUpperCase() === id.toUpperCase());
+    let session: DiagnosticSession | undefined;
+    for (const candidate of candidates) {
+      session = sessions.find((s) => s.sessionId.toUpperCase() === candidate);
+      if (session) break;
+    }
+
+    if (!session) {
+      const fetchDoc = activeSecurityHooks.fetchFirestoreDoc || defaultHooks.fetchFirestoreDoc!;
+      for (const candidate of candidates) {
+        if (candidate === 'PUBLIC' || !/^[A-Z0-9_-]{3,64}$/.test(candidate)) continue;
+        const pubRes = await fetchDoc(`publicSessions/${candidate}`);
+        if (pubRes.ok && pubRes.data) {
+          const d = pubRes.data;
+          session = {
+            sessionId: String(d.sessionId || candidate),
+            ownerRef: typeof d.ownerRef === 'string' ? d.ownerRef : '',
+            teacherId: '',
+            teacherEmail: '',
+            title: String(d.title || ''),
+            institution: String(d.institution || ''),
+            level: String(d.level || ''),
+            stream: String(d.stream || ''),
+            classNumber: String(d.classNumber || d.class || ''),
+            province: String(d.province || ''),
+            createdAt: String(d.createdAt || ''),
+            formId: String(d.formId || 'official-perceptions'),
+            formTitle: String(d.formTitle || 'تشخيص التصورات حول الفلسفة'),
+            questions: Array.isArray(d.questions) ? d.questions : undefined,
+            supervisedMode: d.supervisedMode !== false,
+            isFrozen: Boolean(d.isFrozen || d.isActive === false),
+            isActive: d.isActive !== false && !d.isFrozen,
+          };
+          break;
+        }
+      }
+    }
 
     if (!session) {
       return res.status(404).json({
@@ -2026,10 +2504,9 @@ app.get('/api/forms', requireTeacherOrAdminAuth, async (req: any, res) => {
   try {
     const actor = req.authActor;
     const forms = await loadForms();
-    const filtered =
-      actor.role === 'admin'
-        ? forms
-        : forms.filter((f) => f.isTemplate || isActorOwnerOfRecord(actor, f));
+    // Phase B0.4: Admin may only read central templates (isTemplate === true) and their own forms,
+    // never another teacher's private non-template forms.
+    const filtered = forms.filter((f) => Boolean(f.isTemplate) || isActorOwnerOfRecord(actor, f));
     res.json({ forms: filtered });
   } catch (err) {
     console.error('Error loading forms:', err);
@@ -2048,26 +2525,49 @@ app.post('/api/forms', requireTeacherOrAdminAuth, async (req: any, res) => {
     const forms = await loadForms();
     const idx = forms.findIndex((f) => f.formId === formPayload.formId);
     if (idx > -1) {
-      if (actor.role !== 'admin' && !isActorOwnerOfRecord(actor, forms[idx])) {
+      const existingForm = forms[idx];
+      const existingIsTemplate = Boolean(existingForm.isTemplate);
+      const isOwner = isActorOwnerOfRecord(actor, existingForm);
+      const canManageTemplate = actor.role === 'admin' && existingIsTemplate;
+      // Phase B0.4 / B0.4.1: Deny editing another teacher's private form or a template without admin role.
+      if (!isOwner && !canManageTemplate) {
         return res.status(403).json({ error: 'غير مصرح بتعديل استمارة أستاذ آخر.' });
       }
+      // Phase B0.4.1: Strictly forbid promoting any existing private form to a central template (even by admin),
+      // and forbid non-admins from mutating isTemplate.
+      if (formPayload.isTemplate === true && !existingIsTemplate) {
+        return res.status(403).json({ error: 'غير مصرح بتحويل استمارة خاصة إلى قالب مركزي.' });
+      }
+      if (
+        actor.role !== 'admin' &&
+        formPayload.isTemplate !== undefined &&
+        Boolean(formPayload.isTemplate) !== existingIsTemplate
+      ) {
+        return res.status(403).json({ error: 'غير مصرح بتغيير تصنيف الاستمارة المركزية.' });
+      }
       forms[idx] = {
-        ...forms[idx],
+        ...existingForm,
         ...formPayload,
-        teacherId: forms[idx].teacherId || actor.uid,
-        teacherEmail: forms[idx].teacherEmail || actor.email,
-        isTemplate: actor.role === 'admin' ? Boolean(formPayload.isTemplate) : false,
+        teacherId: existingForm.teacherId || actor.uid,
+        teacherEmail: existingForm.teacherEmail || actor.email,
+        isTemplate: existingIsTemplate,
         updatedAt: new Date().toISOString(),
       };
       await saveForms(forms);
       return res.json({ success: true, form: forms[idx] });
     }
 
+    const requestedTemplate = Boolean(formPayload.isTemplate);
+    // Phase B0.4.1: Reject teachers explicitly attempting to create central templates.
+    if (requestedTemplate && actor.role !== 'admin') {
+      return res.status(403).json({ error: 'غير مصرح للأساتذة بإنشاء قوالب مركزية.' });
+    }
+
     const createdForm = {
       ...formPayload,
       teacherId: actor.uid,
       teacherEmail: actor.email,
-      isTemplate: actor.role === 'admin' ? Boolean(formPayload.isTemplate) : false,
+      isTemplate: actor.role === 'admin' ? requestedTemplate : false,
       createdAt: formPayload.createdAt || new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
@@ -2241,7 +2741,49 @@ app.post(
         return res.status(400).json({ error: 'اسم التلميذ مطلوب لمزامنة حالة المراقبة.' });
       }
 
-      const sessionId = id.toUpperCase();
+      const sessionId = normalizeSessionCodeInput(String(id || ''));
+      if (!sessionId || sessionId === 'PUBLIC' || !/^[A-Z0-9_-]{3,64}$/.test(sessionId)) {
+        return res.status(400).json({ error: 'صيغة رمز الجلسة غير صالحة.' });
+      }
+      if (req.studentActor?.isGuestSession && req.studentActor.sessionId !== sessionId) {
+        return res.status(403).json({ error: 'رمز جلسة التلميذ غير مصرح به لهذه الجلسة.' });
+      }
+
+      const fetchDoc = activeSecurityHooks.fetchFirestoreDoc || defaultHooks.fetchFirestoreDoc!;
+      const pubRes = await fetchDoc(
+        `publicSessions/${sessionId}`,
+        req.studentActor?.firebaseIdToken || undefined
+      );
+      if (pubRes.ok && pubRes.data) {
+        if (pubRes.data.isActive === false || pubRes.data.isFrozen === true) {
+          return res.status(403).json({
+            error: 'عذراً، هذه الجلسة التشخيصية مجمدة حالياً ولا تقبل تحديثات المراقبة.',
+          });
+        }
+      } else if (pubRes.status === 404) {
+        if (isProductionRuntime) {
+          return res.status(404).json({
+            error: 'رمز الجلسة التشخيصية غير معتمد أو منتهي الصلاحية.',
+          });
+        }
+        const localSessions = await loadSessions();
+        const localSess = localSessions.find((s) => s.sessionId.toUpperCase() === sessionId);
+        if (!localSess) {
+          return res.status(404).json({
+            error: 'رمز الجلسة التشخيصية غير معتمد أو منتهي الصلاحية.',
+          });
+        }
+        if (localSess.isFrozen || localSess.isActive === false) {
+          return res.status(403).json({
+            error: 'عذراً، هذه الجلسة التشخيصية مجمدة حالياً ولا تقبل تحديثات المراقبة.',
+          });
+        }
+      } else {
+        return res.status(503).json({
+          error: 'تعذر التحقق من حالة الجلسة عبر Firestore حالياً. يرجى المحاولة بعد لحظات.',
+        });
+      }
+
       const studentUid = req.studentActor.uid;
       const monitoringData = await loadMonitoring();
       if (!monitoringData[sessionId]) {
@@ -2475,31 +3017,38 @@ ${compiledQA}
   ]
 }`;
 
-    const response = await generateContentWithRetry(client, {
-      model: PRIMARY_FREE_GEMINI_MODEL,
-      contents: prompt,
-      config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            cognitiveFear: { type: Type.INTEGER },
-            cognitiveCuriosity: { type: Type.INTEGER },
-            shallowThinking: { type: Type.INTEGER },
-            criticalThinking: { type: Type.INTEGER },
-            learningReadiness: { type: Type.INTEGER },
-            classification: { type: Type.STRING },
-            explanation: { type: Type.STRING },
-            pedagogicalRecommendationsList: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING }
-            }
-          },
-          required: ['cognitiveFear', 'cognitiveCuriosity', 'shallowThinking', 'criticalThinking', 'learningReadiness', 'classification', 'explanation', 'pedagogicalRecommendationsList']
+    const response = await generateContentWithRetry(
+      client,
+      {
+        model: PRIMARY_FREE_GEMINI_MODEL,
+        contents: prompt,
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              cognitiveFear: { type: Type.INTEGER },
+              cognitiveCuriosity: { type: Type.INTEGER },
+              shallowThinking: { type: Type.INTEGER },
+              criticalThinking: { type: Type.INTEGER },
+              learningReadiness: { type: Type.INTEGER },
+              classification: { type: Type.STRING },
+              explanation: { type: Type.STRING },
+              pedagogicalRecommendationsList: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING }
+              }
+            },
+            required: ['cognitiveFear', 'cognitiveCuriosity', 'shallowThinking', 'criticalThinking', 'learningReadiness', 'classification', 'explanation', 'pedagogicalRecommendationsList']
+          }
         }
-      }
-    });
+      },
+      3,
+      600,
+      13000,
+      { failFastOnQuotaCooldown: true }
+    );
 
     const parsed = JSON.parse(response.text.trim());
 
@@ -2580,7 +3129,79 @@ async function requireStudentOrTeacherSubmissionAuth(req: any, res: any, next: a
   return requireStudentAppCheckAndAuth(req, res, next);
 }
 
-// Option A public student AI scoring endpoint (returns signed envelope over HTTPS only; zero Firestore writes)
+// Issue signed guest student session token when Firebase Anonymous Auth is disabled
+app.post('/api/student-session', publicReadRateLimiter, async (req: any, res) => {
+  try {
+    const appCheckHeader = req.headers['x-firebase-appcheck'] as string | undefined;
+    const appCheckFn = activeSecurityHooks.verifyAppCheck || defaultHooks.verifyAppCheck!;
+    const appCheckRes = await appCheckFn(appCheckHeader);
+    if (!appCheckRes.valid) {
+      return res.status(403).json({
+        error: appCheckRes.reason || 'تعذر التحقق من سلامة تطبيق العميل (App Check).'
+      });
+    }
+
+    const rawSessionId = normalizeSessionCodeInput(String(req.body?.sessionId || ''));
+    if (!rawSessionId || rawSessionId === 'PUBLIC' || !/^[A-Z0-9_-]{3,64}$/.test(rawSessionId)) {
+      return res.status(400).json({ error: 'صيغة رمز الجلسة غير صالحة.' });
+    }
+
+    // Phase C1.3: Reject client-supplied guestUid without trusted proof and always generate server-side.
+    if (req.body?.guestUid !== undefined && String(req.body.guestUid).trim() !== '') {
+      return res.status(403).json({
+        error: 'لا يُسمح بتحديد هوية الضيف (guestUid) من طرف العميل. يتم توليد الهوية من الخادم فقط.',
+      });
+    }
+    const guestUid = `stu_g_${crypto.randomBytes(12).toString('hex')}`;
+
+    const fetchDoc = activeSecurityHooks.fetchFirestoreDoc || defaultHooks.fetchFirestoreDoc!;
+    const pubRes = await fetchDoc(`publicSessions/${rawSessionId}`);
+    if (pubRes.ok && pubRes.data) {
+      if (pubRes.data.isActive === false || pubRes.data.isFrozen === true) {
+        return res.status(403).json({
+          error: 'عذراً، هذه الجلسة التشخيصية مجمدة حالياً ولا تقبل ردوداً جديدة.',
+        });
+      }
+    } else if (pubRes.status === 404) {
+      if (isProductionRuntime) {
+        return res.status(404).json({
+          error: 'رمز الجلسة التشخيصية غير معتمد أو منتهي الصلاحية.',
+        });
+      }
+      const localSessions = await loadSessions();
+      const localSess = localSessions.find((s) => s.sessionId.toUpperCase() === rawSessionId);
+      if (!localSess) {
+        return res.status(404).json({
+          error: 'رمز الجلسة التشخيصية غير معتمد أو منتهي الصلاحية.',
+        });
+      }
+      if (localSess.isFrozen || localSess.isActive === false) {
+        return res.status(403).json({
+          error: 'عذراً، هذه الجلسة التشخيصية مجمدة حالياً ولا تقبل ردوداً جديدة.',
+        });
+      }
+    } else {
+      return res.status(503).json({
+        error: 'تعذر التحقق من حالة الجلسة حالياً. يرجى المحاولة بعد لحظات.',
+      });
+    }
+
+    const { token, expiresAtMs } = issueStudentGuestToken(guestUid, rawSessionId);
+    return res.json({
+      success: true,
+      token,
+      purpose: STUDENT_GUEST_TOKEN_PURPOSE,
+      studentAuthUid: guestUid,
+      sessionId: rawSessionId,
+      expiresAtMs,
+    });
+  } catch (err) {
+    console.error('Error issuing guest student session token:', err);
+    return res.status(500).json({ error: 'تعذر إنشاء جلسة التلميذ المؤقتة.' });
+  }
+});
+
+// Option A public student AI scoring endpoint (verifies publicSessions via Firestore REST; zero JSON reads/writes)
 app.post(
   '/api/submissions/analyze-public',
   publicReadRateLimiter,
@@ -2593,16 +3214,154 @@ app.post(
         return res.status(400).json({ error: 'بيانات الإجابات ومعرّف الجلسة مطلوبة للتحليل.' });
       }
 
-      const targetSessionId = String(sessionId).toUpperCase().trim();
+      const targetSessionId = normalizeSessionCodeInput(String(sessionId));
+      if (req.studentActor?.isGuestSession && req.studentActor.sessionId !== targetSessionId) {
+        return res.status(403).json({ error: 'رمز جلسة التلميذ غير مصرح به لهذه الجلسة.' });
+      }
       const studentAuthUid = String(req.studentActor.uid);
       const submissionId = `${targetSessionId}_${studentAuthUid}`;
+      const idToken = req.studentActor.firebaseIdToken || undefined;
 
-      const sessions = await loadSessions();
-      const matchedSession = sessions.find((s) => s.sessionId.toUpperCase() === targetSessionId);
-      if (matchedSession && matchedSession.isFrozen) {
-        return res.status(403).json({
-          error: 'عذراً، هذه الجلسة التشخيصية مجمدة حالياً ولا تقبل ردوداً جديدة.',
+      const fetchDoc = activeSecurityHooks.fetchFirestoreDoc || defaultHooks.fetchFirestoreDoc!;
+      const pubSessionRes = await fetchDoc(`publicSessions/${targetSessionId}`, idToken);
+      let resolvedOwnerRef = '';
+      if (pubSessionRes.ok && pubSessionRes.data) {
+        if (pubSessionRes.data.isActive === false || pubSessionRes.data.isFrozen === true) {
+          return res.status(403).json({
+            error: 'عذراً، هذه الجلسة التشخيصية مجمدة حالياً ولا تقبل ردوداً جديدة.',
+          });
+        }
+        resolvedOwnerRef = typeof pubSessionRes.data.ownerRef === 'string' ? pubSessionRes.data.ownerRef : '';
+      } else if (pubSessionRes.status === 404) {
+        if (isProductionRuntime) {
+          return res.status(404).json({
+            error: 'رمز الجلسة التشخيصية غير معتمد أو منتهي الصلاحية.',
+          });
+        }
+        const localSessions = await loadSessions();
+        const localSess = localSessions.find((s) => s.sessionId.toUpperCase() === targetSessionId);
+        if (!localSess) {
+          return res.status(404).json({
+            error: 'رمز الجلسة التشخيصية غير معتمد أو منتهي الصلاحية.',
+          });
+        }
+        if (localSess.isFrozen || localSess.isActive === false) {
+          return res.status(403).json({
+            error: 'عذراً، هذه الجلسة التشخيصية مجمدة حالياً ولا تقبل ردوداً جديدة.',
+          });
+        }
+        resolvedOwnerRef = typeof localSess.ownerRef === 'string' ? localSess.ownerRef : '';
+      } else {
+        return res.status(503).json({
+          error: 'تعذر التحقق من حالة الجلسة عبر Firestore حالياً. يرجى المحاولة بعد لحظات.',
         });
+      }
+
+      const scoringMode = req.body?.scoringMode === 'instant' ? 'instant' : 'ai';
+      const diagnosis =
+        scoringMode === 'instant'
+          ? questionLabels && Object.keys(questionLabels).length > 0
+            ? performCustomFormRuleBasedAnalysis(answers, questionLabels, questionMeta)
+            : performRuleBasedAnalysis(answers)
+          : questionLabels && Object.keys(questionLabels).length > 0
+          ? await performCustomFormAIBasedAnalysis(answers, questionLabels, questionMeta)
+          : await performAIBasedAnalysis(answers);
+
+      const finalReliability =
+        typeof reliabilityIndex === 'number' && Number.isFinite(reliabilityIndex)
+          ? Math.max(0, Math.min(100, Math.round(reliabilityIndex)))
+          : 100;
+      const finalViolations = Array.isArray(violations) ? violations.slice(0, 50) : [];
+      const deepEnrichment = buildDeepDiagnosticEnrichment(
+        answers,
+        diagnosis.metrics,
+        diagnosis.classification,
+        finalReliability,
+        finalViolations,
+        questionLabels,
+        questionMeta
+      );
+      const enrichedDiagnosis = {
+        ...diagnosis,
+        ...deepEnrichment,
+        pedagogicalRecommendationsList:
+          diagnosis.pedagogicalRecommendationsList && diagnosis.pedagogicalRecommendationsList.length > 0
+            ? diagnosis.pedagogicalRecommendationsList
+            : deepEnrichment.remedialPlan.map((step) => `${step.phase}: ${step.action}`),
+      };
+
+      const analysisOrigin: 'gemini' | 'heuristic' =
+        diagnosis.analysisSource === 'gemini' ? 'gemini' : 'heuristic';
+      const enrichmentStatus =
+        analysisOrigin === 'gemini' ? 'enriched' : scoringMode === 'instant' ? 'pending' : 'heuristic';
+
+      const signedEnvelope = signAnalysisEnvelope({
+        submissionId,
+        sessionId: targetSessionId,
+        studentAuthUid,
+        answers,
+        analysis: enrichedDiagnosis,
+        analysisOrigin,
+      });
+
+      const deliveredAt = new Date().toISOString();
+      const deliveryReceiptId = `REC-${targetSessionId.slice(-4)}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+
+      return res.json({
+        success: true,
+        submissionId,
+        sessionId: targetSessionId,
+        studentAuthUid,
+        ownerRef: resolvedOwnerRef,
+        deliveryReceiptId,
+        deliveredAt,
+        analysis: enrichedDiagnosis,
+        signedEnvelope,
+        signatureIntegrity: 'valid',
+        analysisOrigin,
+        enrichmentStatus,
+        contentTruthNote: CONTENT_TRUTH_DISCLAIMER,
+      });
+    } catch (err: any) {
+      console.error('Error in POST /api/submissions/analyze-public:', err);
+      const mapped = mapGeminiErrorResponse(err, 'تعذر إتمام التحليل التشخيصي للإجابات.');
+      return res.status(mapped.httpStatus).json({ error: mapped.error });
+    }
+  }
+);
+
+// Owner-scoped teacher endpoint to enrich instant heuristic submissions with Gemini in background
+app.post(
+  '/api/submissions/enrich-ai',
+  requireTeacherOrAdminAuth,
+  aiRateLimiter,
+  async (req: any, res) => {
+    try {
+      const actor = req.authActor;
+      const { sessionId, answers, questionLabels, questionMeta, reliabilityIndex, violations } = req.body || {};
+      if (!sessionId || !answers || typeof answers !== 'object') {
+        return res.status(400).json({ error: 'بيانات الجلسة والإجابات مطلوبة لإثراء التحليل.' });
+      }
+
+      const targetSessionId = normalizeSessionCodeInput(String(sessionId));
+      // Phase C1.3: Verify session ownership strictly via Firestore (never local sessions.json as ownership proof).
+      const idToken = typeof actor.firebaseIdToken === 'string' ? actor.firebaseIdToken : '';
+      if (!idToken || idToken.split('.').length !== 3) {
+        return res.status(403).json({ error: 'غير مصرح بإثراء التحليل دون رمز مصادقة Firebase موثق.' });
+      }
+      const fetchDoc = activeSecurityHooks.fetchFirestoreDoc || defaultHooks.fetchFirestoreDoc!;
+      const sessRes = await fetchDoc(`sessions/${targetSessionId}`, idToken);
+      if (sessRes.status === 403) {
+        return res.status(403).json({ error: 'لا تملك صلاحية إثراء استجابات هذه الجلسة.' });
+      }
+      if (sessRes.status === 404) {
+        return res.status(404).json({ error: 'الجلسة غير موجودة في Firestore.' });
+      }
+      if (!sessRes.ok || !sessRes.data) {
+        return res.status(503).json({ error: 'تعذر التحقق من ملكية الجلسة عبر Firestore حالياً.' });
+      }
+      if (!isActorOwnerOfRecord(actor, sessRes.data)) {
+        return res.status(403).json({ error: 'لا تملك صلاحية إثراء استجابات هذه الجلسة.' });
       }
 
       const diagnosis =
@@ -2610,7 +3369,10 @@ app.post(
           ? await performCustomFormAIBasedAnalysis(answers, questionLabels, questionMeta)
           : await performAIBasedAnalysis(answers);
 
-      const finalReliability = typeof reliabilityIndex === 'number' ? reliabilityIndex : 100;
+      const finalReliability =
+        typeof reliabilityIndex === 'number' && Number.isFinite(reliabilityIndex)
+          ? Math.max(0, Math.min(100, Math.round(reliabilityIndex)))
+          : 100;
       const finalViolations = Array.isArray(violations) ? violations.slice(0, 50) : [];
       const deepEnrichment = buildDeepDiagnosticEnrichment(
         answers,
@@ -2633,30 +3395,18 @@ app.post(
       const analysisOrigin: 'gemini' | 'heuristic' =
         diagnosis.analysisSource === 'gemini' ? 'gemini' : 'heuristic';
 
-      const signedEnvelope = signAnalysisEnvelope({
-        submissionId,
-        sessionId: targetSessionId,
-        studentAuthUid,
-        answers,
-        analysis: enrichedDiagnosis,
-        analysisOrigin,
-      });
-
       return res.json({
         success: true,
-        submissionId,
-        sessionId: targetSessionId,
-        studentAuthUid,
         analysis: enrichedDiagnosis,
-        signedEnvelope,
-        signatureIntegrity: 'valid',
         analysisOrigin,
-        contentTruthNote: CONTENT_TRUTH_DISCLAIMER,
+        enrichmentStatus: analysisOrigin === 'gemini' ? 'enriched' : 'heuristic',
       });
     } catch (err: any) {
-      console.error('Error in POST /api/submissions/analyze-public:', err);
-      const mapped = mapGeminiErrorResponse(err, 'تعذر إتمام التحليل التشخيصي للإجابات.');
-      return res.status(mapped.httpStatus).json({ error: mapped.error });
+      console.warn('Background AI enrichment fallback:', err?.message || err);
+      return res.status(200).json({
+        success: false,
+        enrichmentStatus: 'deferred',
+      });
     }
   }
 );
@@ -2665,6 +3415,15 @@ app.post(
 const handlePostSubmission = async (req: any, res: express.Response) => {
   const reqId = Math.random().toString(36).substring(2, 8).toUpperCase();
   try {
+    // Phase C1.3: Never persist student guest submissions into ephemeral local data/submissions.json in production.
+    if (isProductionRuntime && req.studentActor && !req.authActor) {
+      return res.status(403).json({
+        error:
+          'لا يُسمح بحفظ مشاركات التلاميذ في ملفات JSON المحلية ضمن بيئة الإنتاج. يجب استخدام المصادقة المجهولة (Firebase Anonymous Auth) والحفظ المباشر في Firestore.',
+        code: 'PRODUCTION_JSON_PERSISTENCE_DISABLED',
+      });
+    }
+
     const { studentName, answers, sessionId, questionLabels, questionMeta } = req.body || {};
 
     if (!studentName || !answers || !sessionId) {
@@ -2676,7 +3435,7 @@ const handlePostSubmission = async (req: any, res: express.Response) => {
     const sessions = await loadSessions();
     console.log(`[Server:handlePostSubmission:${reqId}] Loaded ${sessions.length} sessions total.`);
 
-    const targetSessionId = sessionId.toUpperCase().trim();
+    const targetSessionId = normalizeSessionCodeInput(String(sessionId));
     const activeSession = sessions.find(s => s.sessionId.toUpperCase() === targetSessionId);
     if (!activeSession) {
       console.warn(`[Server:handlePostSubmission:${reqId}] Session code "${targetSessionId}" not found in current sessions list.`);
@@ -2850,10 +3609,9 @@ const handlePostSubmission = async (req: any, res: express.Response) => {
 app.post('/api/submissions', requireStudentOrTeacherSubmissionAuth, aiRateLimiter, handlePostSubmission);
 app.post('/api/student-submit', requireStudentOrTeacherSubmissionAuth, aiRateLimiter, handlePostSubmission);
 
-// Real-time SSE stream for instant student-to-teacher delivery (Authenticated Teacher or Admin)
+// Real-time SSE stream for instant student-to-teacher delivery (Authenticated owner only; no admin wildcard)
 app.get('/api/realtime/teacher-stream', requireTeacherOrAdminAuth, (req: any, res) => {
   const actor = req.authActor;
-  const isAdmin = actor.role === 'admin';
 
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -2863,7 +3621,7 @@ app.get('/api/realtime/teacher-stream', requireTeacherOrAdminAuth, (req: any, re
     (res as any).flushHeaders();
   }
 
-  const streamKey = isAdmin ? '__admin__' : actor.email;
+  const streamKey = actor.email.trim().toLowerCase();
   registerSseClient(streamKey, res);
 
   sendSsePacket(res, 'connected', {
@@ -2905,14 +3663,15 @@ app.post('/api/sync/reconcile', requireTeacherOrAdminAuth, async (req: any, res)
       const existingSessionIds = new Set(sessions.map((s) => s.sessionId.toUpperCase()));
       for (const ls of localSessions) {
         if (!ls || !ls.sessionId) continue;
-        const lsEmail = String(ls.teacherEmail || (ls as any).teacher_email || '').trim().toLowerCase();
-        if (!isAdmin && lsEmail && lsEmail !== trimmedEmail) continue;
+        const lsHasOwner = Boolean(ls.teacherId || (ls as any).teacher_id || ls.teacherEmail || (ls as any).teacher_email);
+        if (lsHasOwner && !isActorOwnerOfRecord(actor, ls)) continue;
         const code = String(ls.sessionId).toUpperCase().trim();
         if (!existingSessionIds.has(code)) {
           sessions.push({
             ...ls,
             sessionId: code,
-            teacherEmail: lsEmail || trimmedEmail
+            teacherId: actor.uid,
+            teacherEmail: trimmedEmail
           });
           existingSessionIds.add(code);
           sessionsMutated = true;
@@ -2929,10 +3688,16 @@ app.post('/api/sync/reconcile', requireTeacherOrAdminAuth, async (req: any, res)
       let formsMutated = false;
       for (const lf of localForms) {
         if (!lf || !lf.formId || !lf.title) continue;
-        const lfEmail = String(lf.teacherEmail || '').trim().toLowerCase();
-        if (!isAdmin && lfEmail && lfEmail !== trimmedEmail) continue;
+        if (lf.isTemplate === true && !isAdmin) continue;
+        const lfHasOwner = Boolean(lf.teacherId || lf.teacherEmail);
+        if (lfHasOwner && !isActorOwnerOfRecord(actor, lf)) continue;
         if (!existingFormIds.has(lf.formId)) {
-          forms.push(lf);
+          forms.push({
+            ...lf,
+            isTemplate: lf.isTemplate === true && isAdmin,
+            teacherId: actor.uid,
+            teacherEmail: trimmedEmail
+          });
           existingFormIds.add(lf.formId);
           formsMutated = true;
         }
@@ -2951,17 +3716,24 @@ app.post('/api/sync/reconcile', requireTeacherOrAdminAuth, async (req: any, res)
     let mergedCount = 0;
     let processedQueueCount = 0;
 
-    // 1. Reconcile any local teacher edits / missing submissions sent from IndexedDB
+    // 1. Reconcile only records strictly owned by the authenticated actor (no admin wildcard bypass)
     if (Array.isArray(localSubmissions)) {
       for (const localSub of localSubmissions) {
         if (!localSub || !localSub.id) continue;
-        const subEmail = String(localSub.teacherEmail || localSub.teacher_email || '').trim().toLowerCase();
-        if (!isAdmin && subEmail && subEmail !== trimmedEmail) continue;
+        const subHasOwner = Boolean(
+          localSub.teacherId || localSub.teacher_id || localSub.teacherEmail || localSub.teacher_email
+        );
+        if (subHasOwner && !isActorOwnerOfRecord(actor, localSub)) continue;
 
         const existing = byId.get(localSub.id);
+        if (existing && !isActorOwnerOfRecord(actor, existing)) continue;
         if (!existing) {
           byId.set(localSub.id, {
             ...localSub,
+            teacherId: actor.uid,
+            teacher_id: actor.uid,
+            teacherEmail: trimmedEmail,
+            teacher_email: trimmedEmail,
             syncState: 'synced',
             localUpdatedAt: new Date().toISOString()
           });
@@ -2983,7 +3755,7 @@ app.post('/api/sync/reconcile', requireTeacherOrAdminAuth, async (req: any, res)
       }
     }
 
-    // 2. Process any offline queued student payloads if present
+    // 2. Process any offline queued student payloads only for sessions owned by the authenticated actor
     if (Array.isArray(offlineQueue)) {
       for (const qItem of offlineQueue) {
         const p = qItem?.payload || qItem;
@@ -2992,7 +3764,7 @@ app.post('/api/sync/reconcile', requireTeacherOrAdminAuth, async (req: any, res)
           (s) => s.sessionId.toUpperCase() === String(p.sessionId).toUpperCase().trim()
         );
         if (!targetSess) continue;
-        if (!isAdmin && targetSess.teacherEmail.toLowerCase().trim() !== trimmedEmail) continue;
+        if (!isActorOwnerOfRecord(actor, targetSess)) continue;
 
         const qId = p.clientSubmissionId || qItem.localQueueId || ('sub_' + Math.random().toString(36).substr(2, 9));
         if (byId.has(qId)) continue;
@@ -3051,12 +3823,8 @@ app.post('/api/sync/reconcile', requireTeacherOrAdminAuth, async (req: any, res)
       await saveSubmissions(updatedAll);
     }
 
-    const scopedSubs = isAdmin
-      ? updatedAll
-      : updatedAll.filter((s) => String(s.teacherEmail || s.teacher_email || '').trim().toLowerCase() === trimmedEmail);
-    const scopedSessions = isAdmin
-      ? sessions
-      : sessions.filter((s) => s.teacherEmail.trim().toLowerCase() === trimmedEmail);
+    const scopedSubs = updatedAll.filter((s) => isActorOwnerOfRecord(actor, s));
+    const scopedSessions = sessions.filter((s) => isActorOwnerOfRecord(actor, s));
 
     scopedSubs.sort((a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime());
     scopedSessions.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
@@ -3239,14 +4007,15 @@ app.post('/api/forms/refine-question', requireTeacherOrAdminAuth, aiRateLimiter,
   }
 });
 
-// Endpoint to retrieve student submissions (Strictly derived from verified authActor)
+// Endpoint to retrieve student submissions (Strictly derived from verified authActor ownership;
+// Phase B0: platform admin role does NOT automatically grant access to private student submissions)
 app.get('/api/submissions', requireTeacherOrAdminAuth, async (req: any, res) => {
   try {
     const actor = req.authActor;
     const { sessionId } = req.query;
     const submissions = await loadSubmissions();
 
-    let filtered = submissions;
+    let filtered = submissions.filter((s) => isActorOwnerOfRecord(actor, s));
 
     if (sessionId) {
       const targetSessionId = (sessionId as string).toUpperCase().trim();
@@ -3254,10 +4023,6 @@ app.get('/api/submissions', requireTeacherOrAdminAuth, async (req: any, res) => 
         const sid = s.session_id || s.sessionId;
         return sid && sid.toUpperCase().trim() === targetSessionId;
       });
-    }
-
-    if (actor.role !== 'admin') {
-      filtered = filtered.filter((s) => isActorOwnerOfRecord(actor, s));
     }
 
     res.json({
@@ -3329,7 +4094,7 @@ function calculateFiveAxesScoresServer(answers: any) {
   return [axis1, axis2, axis3, axis4, axis5];
 }
 
-// On-demand Gemini advanced pedagogical analysis route (Option A: returns signed HTTPS envelope ONLY, no Firestore write)
+// On-demand Gemini advanced pedagogical analysis route (Option A: verifies ownership via Firestore REST; returns signed HTTPS envelope ONLY)
 app.post(
   '/api/submissions/:id/analyze-gemini',
   requireTeacherOrAdminAuth,
@@ -3338,25 +4103,64 @@ app.post(
     try {
       const actor = req.authActor;
       const { id } = req.params;
+      const cleanId = String(id || '').trim();
+      const idToken = typeof actor.firebaseIdToken === 'string' ? actor.firebaseIdToken : '';
+      const fetchDoc = activeSecurityHooks.fetchFirestoreDoc || defaultHooks.fetchFirestoreDoc!;
 
-      const submissions = await loadSubmissions();
-      const index = submissions.findIndex((s) => s.id === id);
-      const providedSubmission = req.body?.submission;
-
-      if (index === -1 && (!providedSubmission || typeof providedSubmission !== 'object')) {
-        return res.status(404).json({ error: 'ملف التلميذ غير موجود.' });
+      // Phase B0.2: Strictly require a verified Firebase ID Token and an authoritative Firestore submission doc.
+      // Never accept client-supplied submission/teacherId/teacherEmail/session as proof of ownership,
+      // and never allow platform admin role to bypass resource ownership.
+      if (!idToken || idToken.split('.').length !== 3) {
+        return res.status(403).json({
+          error: 'غير مصرح بتحليل مشاركة دون رمز مصادقة Firebase موثق يثبت ملكية المورد.',
+        });
       }
 
-      const submission: StudentSubmission =
-        index !== -1
-          ? submissions[index]
-          : {
-              ...(providedSubmission as StudentSubmission),
-              id: providedSubmission.id || id,
-            };
-
-      if (!isActorOwnerOfRecord(actor, submission)) {
+      const firestoreSubRes = await fetchDoc(`submissions/${cleanId}`, idToken);
+      if (firestoreSubRes.status === 403) {
         return res.status(403).json({ error: 'غير مصرح بتحليل ملف تلميذ يعود لأستاذ آخر.' });
+      }
+      if (firestoreSubRes.status === 0 || firestoreSubRes.status >= 500) {
+        return res.status(503).json({ error: 'تعذر التحقق من ملف التلميذ عبر Firestore حالياً.' });
+      }
+
+      if (!firestoreSubRes.ok || !firestoreSubRes.data) {
+        return res.status(404).json({
+          error: 'ملف التلميذ غير موجود في السحابة. يرجى مزامنة المشاركة مع Firestore أولاً قبل تشغيل التحليل.',
+        });
+      }
+
+      const submission: StudentSubmission = {
+        ...(firestoreSubRes.data as any),
+        id: (firestoreSubRes.data as any)?.id || cleanId,
+      } as StudentSubmission;
+
+      if (
+        (submission.teacherId || submission.teacher_id || submission.teacherEmail || submission.teacher_email) &&
+        !isActorOwnerOfRecord(actor, submission)
+      ) {
+        return res.status(403).json({ error: 'غير مصرح بتحليل ملف تلميذ يعود لأستاذ آخر.' });
+      }
+
+      const candidateSessionId = String(submission.sessionId || submission.session_id || '')
+        .toUpperCase()
+        .trim();
+      if (!candidateSessionId) {
+        return res.status(403).json({
+          error: 'ملف التلميذ لا يحتوي على مرجع جلسة موثق للتحقق من الملكية.',
+        });
+      }
+
+      // Always verify ownership of the parent session in Firestore (no admin wildcard bypass).
+      const sessRes = await fetchDoc(`sessions/${candidateSessionId}`, idToken);
+      if (sessRes.status === 403) {
+        return res.status(403).json({ error: 'غير مصرح بتحليل ملف تلميذ يعود لأستاذ آخر.' });
+      }
+      if (sessRes.status === 0 || sessRes.status >= 500) {
+        return res.status(503).json({ error: 'تعذر التحقق من ملكية الجلسة عبر Firestore حالياً.' });
+      }
+      if (!sessRes.ok || !sessRes.data || !isActorOwnerOfRecord(actor, sessRes.data)) {
+        return res.status(403).json({ error: 'غير مصرح بتحليل ملف تلميذ يعود لجلسة لا تملكها.' });
       }
 
       const rawAnswers: any = submission.answers || {};
@@ -3367,7 +4171,7 @@ app.post(
 
       const [a1, a2, a3, a4, a5] = calculateFiveAxesScoresServer(rawAnswers);
 
-      const client = getGeminiClient();
+      const client = (activeSecurityHooks.getGeminiClient || defaultHooks.getGeminiClient!)();
       if (!client) {
         return res.status(400).json({
           error:
@@ -3411,7 +4215,7 @@ app.post(
   ]
 }`;
 
-      const response = await generateContentWithRetry(client, {
+      const response = await (activeSecurityHooks.generateContent || defaultHooks.generateContent!)(client, {
         model: PRIMARY_FREE_GEMINI_MODEL,
         contents: prompt,
         config: {
@@ -3453,6 +4257,12 @@ app.post(
         submission.analysis.pedagogicalRecommendation = parsed.pedagogicalRecommendationsList.join('\n\n');
       }
 
+      const roundedReliability =
+        typeof submission.reliabilityIndex === 'number' && Number.isFinite(submission.reliabilityIndex)
+          ? Math.max(0, Math.min(100, Math.round(submission.reliabilityIndex)))
+          : 100;
+      submission.reliabilityIndex = roundedReliability;
+
       const finalCls = (submission.analysis.classification || 'تفكير نقدي') as ThinkingStyle;
       const baseMetrics = submission.analysis.metrics || {
         cognitiveFear: 20,
@@ -3464,7 +4274,7 @@ app.post(
         rawAnswers,
         baseMetrics,
         finalCls,
-        typeof submission.reliabilityIndex === 'number' ? submission.reliabilityIndex : 100,
+        roundedReliability,
         submission.violations || []
       );
       submission.analysis = {
@@ -3489,15 +4299,7 @@ app.post(
       });
       submission.signedEnvelope = signedEnvelope;
 
-      if (index !== -1) {
-        submissions[index] = submission;
-        await saveSubmissions(submissions);
-        broadcastRealtimeEvent(submission.teacherEmail || submission.teacher_email, 'submission:updated', {
-          submission,
-        });
-      }
-
-      // Option A: return signed analysis in HTTPS response ONLY; never write trustedAnalysis/analysisStatus to Firestore
+      // Option A: return signed analysis in HTTPS response ONLY; caller persists to Firestore
       res.json({
         success: true,
         submission,
@@ -3518,11 +4320,12 @@ app.post(
   }
 );
 
-// Option A HMAC + hash integrity verification endpoint (HTTPS response only)
+// Option A HMAC + hash integrity verification endpoint (verifies ownership via Firestore REST; non-destructive & idempotent)
 app.post('/api/submissions/:id/verify-analysis', requireTeacherOrAdminAuth, async (req: any, res) => {
   try {
     const actor = req.authActor;
     const { id } = req.params;
+    const cleanId = String(id || '').trim();
     const {
       envelope,
       submissionId,
@@ -3531,33 +4334,136 @@ app.post('/api/submissions/:id/verify-analysis', requireTeacherOrAdminAuth, asyn
       answers,
       analysis,
       requireDeterministicSubmissionId,
-      consumeReplayNonce,
       submission: bodySubmission,
     } = req.body || {};
 
-    let storedRecord: StudentSubmission | undefined;
-    const submissions = await loadSubmissions();
-    storedRecord = submissions.find((s) => s.id === id);
-    if (storedRecord && !isActorOwnerOfRecord(actor, storedRecord)) {
-      return res.status(403).json({ error: 'غير مصرح بالتحقق من ملف يعود لأستاذ آخر.' });
-    }
-    if (!storedRecord && bodySubmission && typeof bodySubmission === 'object') {
-      if (!isActorOwnerOfRecord(actor, bodySubmission)) {
-        return res.status(403).json({ error: 'غير مصرح بالتحقق من ملف يعود لأستاذ آخر.' });
-      }
-      storedRecord = bodySubmission as StudentSubmission;
+    const idToken = typeof actor.firebaseIdToken === 'string' ? actor.firebaseIdToken : '';
+    const fetchDoc = activeSecurityHooks.fetchFirestoreDoc || defaultHooks.fetchFirestoreDoc!;
+
+    // Phase B0.2: Strictly require a verified Firebase ID Token and remove all admin ownership bypasses.
+    if (!idToken || idToken.split('.').length !== 3) {
+      return res.status(403).json({ error: 'غير مصرح بالتحقق من ملف دون رمز مصادقة Firebase موثق.' });
     }
 
-    const resolvedEnvelope = envelope || storedRecord?.signedEnvelope;
-    const resolvedSubmissionId = String(submissionId || storedRecord?.id || id);
+    const subRes = await fetchDoc(`submissions/${cleanId}`, idToken);
+    if (subRes.status === 403) {
+      return res.status(403).json({ error: 'غير مصرح بالتحقق من ملف يعود لأستاذ آخر.' });
+    }
+    if (subRes.status === 0 || subRes.status >= 500) {
+      return res.status(503).json({ error: 'تعذر التحقق من ملف التلميذ عبر Firestore حالياً.' });
+    }
+    let storedRecord: StudentSubmission | undefined;
+    if (subRes.ok && subRes.data) {
+      storedRecord = { ...(subRes.data as any), id: (subRes.data as any).id || cleanId } as StudentSubmission;
+    }
+
+    if (
+      storedRecord &&
+      (storedRecord.teacherId || storedRecord.teacher_id || storedRecord.teacherEmail || storedRecord.teacher_email) &&
+      !isActorOwnerOfRecord(actor, storedRecord)
+    ) {
+      return res.status(403).json({ error: 'غير مصرح بالتحقق من ملف يعود لأستاذ آخر.' });
+    }
+
+    if (bodySubmission && typeof bodySubmission === 'object') {
+      const hasExplicitOwnerFields = Boolean(
+        bodySubmission.teacherId || bodySubmission.teacher_id || bodySubmission.teacherEmail || bodySubmission.teacher_email
+      );
+      if (hasExplicitOwnerFields && !isActorOwnerOfRecord(actor, bodySubmission)) {
+        return res.status(403).json({ error: 'غير مصرح بالتحقق من ملف يعود لأستاذ آخر.' });
+      }
+    }
+
+    const clientSessionId = sessionId ? String(sessionId).toUpperCase().trim() : '';
+    const storedSessionId = storedRecord
+      ? String(storedRecord.sessionId || storedRecord.session_id || '').toUpperCase().trim()
+      : '';
+
+    // Phase B0.4: Never let client-supplied req.body.sessionId override authoritative Firestore storedRecord.sessionId.
+    if (storedSessionId && clientSessionId && clientSessionId !== storedSessionId) {
+      const conflictOrigin: 'gemini' | 'heuristic' | 'unknown' =
+        (envelope || storedRecord?.signedEnvelope)?.analysisOrigin === 'gemini' ||
+        (envelope || storedRecord?.signedEnvelope)?.analysisOrigin === 'heuristic'
+          ? (envelope || storedRecord?.signedEnvelope)?.analysisOrigin
+          : 'unknown';
+      return res.status(422).json({
+        valid: false,
+        signatureIntegrity: 'tampered',
+        analysisOrigin: conflictOrigin,
+        reason: 'عدم تطابق معرّف الجلسة بين الطلب والسجل الموثوق في Firestore.',
+        contentTruthNote: CONTENT_TRUTH_DISCLAIMER,
+        checkedAt: new Date().toISOString(),
+        submissionId: cleanId,
+      });
+    }
+
+    const candidateSessionId = String(
+      storedSessionId ||
+        clientSessionId ||
+        bodySubmission?.sessionId ||
+        bodySubmission?.session_id ||
+        envelope?.sessionId ||
+        ''
+    )
+      .toUpperCase()
+      .trim();
+
+    // Verify ownership of the parent session in Firestore whenever not yet confirmed by storedRecord ownership
+    const hasConfirmedRecordOwner = Boolean(
+      storedRecord &&
+        (storedRecord.teacherId || storedRecord.teacher_id || storedRecord.teacherEmail || storedRecord.teacher_email) &&
+        isActorOwnerOfRecord(actor, storedRecord)
+    );
+    if (!hasConfirmedRecordOwner) {
+      if (!candidateSessionId) {
+        return res.status(403).json({ error: 'غير مصرح بالتحقق من ملف دون مرجع جلسة موثق.' });
+      }
+      const sessRes = await fetchDoc(`sessions/${candidateSessionId}`, idToken);
+      if (sessRes.status === 403) {
+        return res.status(403).json({ error: 'غير مصرح بالتحقق من ملف يعود لأستاذ آخر.' });
+      }
+      if (sessRes.status === 0 || sessRes.status >= 500) {
+        return res.status(503).json({ error: 'تعذر التحقق من ملكية الجلسة عبر Firestore حالياً.' });
+      }
+      if (!sessRes.ok || !sessRes.data || !isActorOwnerOfRecord(actor, sessRes.data)) {
+        return res.status(403).json({ error: 'غير مصرح بالتحقق من ملف يعود لأستاذ آخر.' });
+      }
+    }
+
+    const effectiveRecord: StudentSubmission | undefined =
+      storedRecord || (bodySubmission && typeof bodySubmission === 'object' ? (bodySubmission as StudentSubmission) : undefined);
+
+    const resolvedEnvelope = envelope || effectiveRecord?.signedEnvelope;
+    const envelopeOrigin: 'gemini' | 'heuristic' | 'unknown' =
+      resolvedEnvelope?.analysisOrigin === 'gemini' || resolvedEnvelope?.analysisOrigin === 'heuristic'
+        ? resolvedEnvelope.analysisOrigin
+        : 'unknown';
+
+    if (submissionId && String(submissionId) !== String(id)) {
+      return res.status(422).json({
+        valid: false,
+        signatureIntegrity: 'tampered',
+        analysisOrigin: envelopeOrigin,
+        reason: 'عدم تطابق معرّف الإرسالية بين المسار والطلب.',
+        contentTruthNote: CONTENT_TRUTH_DISCLAIMER,
+        checkedAt: new Date().toISOString(),
+        submissionId: String(submissionId),
+      });
+    }
+    const resolvedSubmissionId = String(effectiveRecord?.id || id);
     const resolvedSessionId = String(
-      sessionId || storedRecord?.sessionId || storedRecord?.session_id || resolvedEnvelope?.sessionId || ''
+      storedSessionId ||
+        clientSessionId ||
+        effectiveRecord?.sessionId ||
+        effectiveRecord?.session_id ||
+        resolvedEnvelope?.sessionId ||
+        ''
     );
     const resolvedStudentAuthUid = String(
-      studentAuthUid || storedRecord?.studentAuthUid || resolvedEnvelope?.studentAuthUid || ''
+      studentAuthUid || effectiveRecord?.studentAuthUid || resolvedEnvelope?.studentAuthUid || ''
     );
-    const resolvedAnswers = answers !== undefined ? answers : storedRecord?.answers;
-    const resolvedAnalysis = analysis !== undefined ? analysis : storedRecord?.analysis;
+    const resolvedAnswers = answers !== undefined ? answers : effectiveRecord?.answers;
+    const resolvedAnalysis = analysis !== undefined ? analysis : effectiveRecord?.analysis;
 
     const verification = verifyAnalysisEnvelope({
       envelope: resolvedEnvelope,
@@ -3567,7 +4473,7 @@ app.post('/api/submissions/:id/verify-analysis', requireTeacherOrAdminAuth, asyn
       answers: resolvedAnswers,
       analysis: resolvedAnalysis,
       requireDeterministicSubmissionId,
-      consumeReplayNonce,
+      consumeReplayNonce: false,
     });
 
     const httpStatus = verification.valid
@@ -3657,12 +4563,49 @@ app.delete('/api/submissions/:id', requireTeacherOrAdminAuth, async (req: any, r
   }
 });
 
-// Endpoint for AI chat assistant for teachers (Authenticated + Rate-limited + PII-redacted)
+const ALLOWED_STANDARD_CHAT_MODELS = new Set(['gemini-helium', 'gemini-3.5-flash-lite']);
+
+function toDecisionScoreResult(raw: any, criteria: string[]): DecisionScoreResult | null {
+  if (!raw || raw.type !== 'score' || typeof raw.score !== 'number') return null;
+  const maxIndex = Math.max(1, criteria.length - 1);
+  const probs: Record<string, number> = raw.probabilities && typeof raw.probabilities === 'object' ? raw.probabilities : {};
+  const legend: Record<string, string> = raw.legend && typeof raw.legend === 'object' ? raw.legend : {};
+  const sortedProbs = Object.entries(probs).sort(([, a], [, b]) => Number(b) - Number(a));
+  const topKey = sortedProbs[0]?.[0];
+  return {
+    score: Number(raw.score.toFixed(2)),
+    maxIndex,
+    normalizedPercent: Math.round(Math.max(0, Math.min(1, raw.score / maxIndex)) * 100),
+    confidence: Number(Number(raw.confidence ?? 0).toFixed(2)),
+    topLabel: topKey ? legend[topKey] || criteria[Number(topKey)] : undefined,
+    probabilities: probs,
+    legend,
+  };
+}
+
+function toDecisionChoiceResult(raw: any): DecisionChoiceResult | null {
+  if (!raw || raw.type !== 'choice' || typeof raw.choice !== 'string') return null;
+  return {
+    choice: raw.choice,
+    confidence: Number(Number(raw.confidence ?? 0).toFixed(2)),
+    probabilities: raw.probabilities && typeof raw.probabilities === 'object' ? raw.probabilities : {},
+  };
+}
+
+function toDecisionNoulResult(raw: any): DecisionNoulResult | null {
+  if (!raw || raw.type !== 'noul' || typeof raw.noul !== 'number') return null;
+  return {
+    probability: Number(raw.noul.toFixed(2)),
+    confidence: Number(Number(raw.confidence ?? Math.max(raw.noul, 1 - raw.noul)).toFixed(2)),
+  };
+}
+
+// Endpoint for AI chat assistant for teachers (Interactions API + Standard models + optional Google Search grounding)
 app.post('/api/ai/teacher-chat', requireTeacherOrAdminAuth, aiRateLimiter, async (req: any, res) => {
   try {
-    const { messages, sessionInfo } = req.body || {};
+    const { messages, sessionInfo, model: requestedModel, useWebSearch } = req.body || {};
 
-    if (!messages || !Array.isArray(messages)) {
+    if (!messages || !Array.isArray(messages) || messages.length === 0) {
       return res.status(400).json({ error: 'حقل المحادثة مطلوب' });
     }
 
@@ -3674,6 +4617,11 @@ app.post('/api/ai/teacher-chat', requireTeacherOrAdminAuth, aiRateLimiter, async
       });
     }
 
+    const chosenModel =
+      typeof requestedModel === 'string' && ALLOWED_STANDARD_CHAT_MODELS.has(requestedModel.trim())
+        ? requestedModel.trim()
+        : 'gemini-helium';
+
     let systemInstruction = `أنت بصفة خبير تربوي ومرشد ديدكتيكي ومفتش ممتاز متخصص في ديدكتيك مادة الفلسفة بالمنظومة التعليمية المغربية.
 مهمتك مساعدة الأساتذة في قراءة وتفسير نتائج التشخيص الفلسفية لأقسامهم بشكل دقيق، وتوفير نصائح وتطبيقات بيداغوجية، مع اقتراح سيناريوهات ملموسة للتدخل العلاجي وتفريق التدريس.
 قدّم دائماً عيادة متخصصة، إجابات واضحة ومكثفة باللغة العربية الفصحى وبصيغة مهنية بيداغوجية راقية ملؤها التشجيع والدعم العملي.
@@ -3682,37 +4630,55 @@ app.post('/api/ai/teacher-chat', requireTeacherOrAdminAuth, aiRateLimiter, async
     if (sessionInfo) {
       systemInstruction += `\n\nإليك معطيات القسم الحالي المشخص لتوجيه استشارتك بدقة قصوى:
 - عنوان الجلسة التشخيصية: ${redactStudentPiiFromText(String(sessionInfo.title || 'غير محدد'))}
-- المستوى الدراسي للقسم: ${sessionInfo.level || 'غير محدد'}
-- الشعبة/المسلك: ${sessionInfo.stream || 'غير محدد'}
-- عدد التلاميذ الذين أكملوا التشخيص: ${sessionInfo.totalStudents || 0} تلميذ(ة)
+- المستوى الدراسي للقسم: ${redactStudentPiiFromText(String(sessionInfo.level || 'غير محدد'))}
+- الشعبة/المسلك: ${redactStudentPiiFromText(String(sessionInfo.stream || 'غير محدد'))}
+- عدد التلاميذ الذين أكملوا التشخيص: ${Number(sessionInfo.totalStudents || 0)} تلميذ(ة)
 - متوسط مؤشرات القسم (من 0 إلى 100):
-  * الخوف المعرفي الجماعي: ${sessionInfo.avgMetrics?.cognitiveFear || 0}%
-  * الفضول المعرفي الجماعي: ${sessionInfo.avgMetrics?.cognitiveCuriosity || 0}%
-  * التفكير السطحي الجماعي: ${sessionInfo.avgMetrics?.shallowThinking || 0}%
-  * التفكير النقدي الجماعي: ${sessionInfo.avgMetrics?.criticalThinking || 0}%
+  * الخوف المعرفي الجماعي: ${Number(sessionInfo.avgMetrics?.cognitiveFear || 0)}%
+  * الفضول المعرفي الجماعي: ${Number(sessionInfo.avgMetrics?.cognitiveCuriosity || 0)}%
+  * التفكير السطحي الجماعي: ${Number(sessionInfo.avgMetrics?.shallowThinking || 0)}%
+  * التفكير النقدي الجماعي: ${Number(sessionInfo.avgMetrics?.criticalThinking || 0)}%
 - توزيع الأنماط والتمثلات الفكرية بالقسم:
-  * نمط التفكير النقدي: ${sessionInfo.distribution?.criticalThinking || 0} تلميذ
-  * نمط الفضول المعرفي: ${sessionInfo.distribution?.cognitiveCuriosity || 0} تلميذ
-  * نمط التفكير السطحي: ${sessionInfo.distribution?.shallowThinking || 0} تلميذ
-  * نمط الخوف المعرفي: ${sessionInfo.distribution?.cognitiveFear || 0} تلميذ`;
+  * نمط التفكير النقدي: ${Number(sessionInfo.distribution?.criticalThinking || 0)} تلميذ
+  * نمط الفضول المعرفي: ${Number(sessionInfo.distribution?.cognitiveCuriosity || 0)} تلميذ
+  * نمط التفكير السطحي: ${Number(sessionInfo.distribution?.shallowThinking || 0)} تلميذ
+  * نمط الخوف المعرفي: ${Number(sessionInfo.distribution?.cognitiveFear || 0)} تلميذ`;
     }
 
-    const contents = messages.map((m: any) => ({
-      role: m.sender === 'user' ? 'user' : 'model',
-      parts: [{ text: redactStudentPiiFromText(String(m.text || '')) }],
+    const recentMessages = messages.slice(-16).map((m: any) => ({
+      role: m?.sender === 'user' ? 'الأستاذ' : 'المساعد',
+      text: redactStudentPiiFromText(String(m?.text || '')).slice(0, 2000),
     }));
+    const latestMessage = recentMessages[recentMessages.length - 1];
+    const priorHistory = recentMessages.slice(0, -1);
 
-    const response = await generateContentWithRetry(client, {
-      model: PRIMARY_FREE_GEMINI_MODEL,
-      contents,
-      config: {
-        systemInstruction,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+    const promptInput =
+      priorHistory.length > 0
+        ? `سياق المحادثة السابقة:\n${priorHistory.map((m) => `- ${m.role}: ${m.text}`).join('\n')}\n\nسؤال الأستاذ الحالي:\n${latestMessage.text}`
+        : latestMessage.text;
+
+    const enableSearch = Boolean(useWebSearch) && chosenModel === 'gemini-helium';
+    const interaction: any = await client.interactions.create({
+      model: chosenModel,
+      input: promptInput,
+      system_instruction: systemInstruction,
+      ...(enableSearch ? { tools: [{ type: 'google_search' }] } : {}),
+      generation_config: {
+        thinking_level: chosenModel === 'gemini-3.5-flash-lite' ? 'minimal' : 'low',
       },
+      store: false,
     });
 
-    const replyText = response.text || '';
-    return res.json({ response: replyText });
+    const replyText = String(interaction?.output_text || '').trim();
+    if (!replyText) {
+      return res.status(502).json({ error: 'لم يرجع المحرك الذكي رداً نصياً صالحاً.' });
+    }
+    const sources = enableSearch ? extractUrlCitationsFromInteraction(interaction) : [];
+    return res.json({
+      response: replyText,
+      model: chosenModel,
+      sources,
+    });
   } catch (error: any) {
     console.error('Error in POST /api/ai/teacher-chat:', error);
     const mapped = mapGeminiErrorResponse(error, 'عذراً، حدث خطأ أثناء معالجة المحادثة الموجهة.');
@@ -3720,26 +4686,612 @@ app.post('/api/ai/teacher-chat', requireTeacherOrAdminAuth, aiRateLimiter, async
   }
 });
 
-// ==================== ADMIN SPECIFIC ROUTING ====================
+// ==================== AI LAB: DECISIONS, SEMANTIC SEARCH, DOCUMENTS, WEB GROUNDING ====================
 
-// Admin queries all registered teachers with their statistics
-app.get('/api/admin/teachers', requireAdminAuth, async (req, res) => {
+// 1) Rubric scoring & triage of student responses using Gemini Decision 2 (zero fake fallbacks)
+app.post('/api/ai/lab/score-submissions', requireTeacherOrAdminAuth, aiRateLimiter, async (req: any, res) => {
   try {
-    const teachers = await loadTeachers();
-    const sessions = await loadSessions();
-    const submissions = await loadSubmissions();
+    const items = Array.isArray(req.body?.items) ? req.body.items : [];
+    if (items.length === 0) {
+      return res.status(400).json({ error: 'يرجى توفير إجابة واحدة على الأقل للتقييم.' });
+    }
+    if (items.length > 15) {
+      return res.status(400).json({ error: 'الحد الأقصى للدفعة الواحدة هو 15 إجابة لضمان سرعة واستقرار التقييم.' });
+    }
 
-    const enriched = teachers.map(t => {
-      const teacherSessionsCount = sessions.filter(s => s.teacherEmail.toLowerCase() === t.email.toLowerCase()).length;
-      const teacherStudentsCount = submissions.filter(s => s.teacher_email && s.teacher_email.toLowerCase() === t.email.toLowerCase()).length;
-      return {
-        ...t,
-        sessionsCount: teacherSessionsCount,
-        studentsCount: teacherStudentsCount
-      };
+    const decisionsAi = getDecisionsGeminiClient();
+    if (!decisionsAi) {
+      return res.status(400).json({
+        error: 'مفتاح Gemini API غير مهيأ على الخادم. لا يمكن تنفيذ التقييم المعياري.',
+      });
+    }
+
+    const problemClarityCriteria = [
+      'غياب التصور أو إجابة غير ذات صلة بالموضوع الفلسفي',
+      'تصور أولي غامض أو عامي يفتقر للتحديد المفاهيمي',
+      'تصور واضح نسبياً لكنه يحتاج ربطاً بإشكال فلسفي أدق',
+      'تصور فلسفي واضح ودقيق يستحضر الإشكال أو المفارقة',
+    ];
+    const argumentDepthCriteria = [
+      'انعدام التعليل أو الاكتفاء بحكم قيمة مباشر',
+      'تعليل انطباعي بسيط مستمد من الرأي العام',
+      'تعليل منطقي جزئي بأمثلة من الواقع أو التجربة',
+      'بناء حجاجي متماسك يوازن بين المواقف أو يبرر أطروحته',
+    ];
+
+    const evaluations: RubricEvaluationItem[] = [];
+    for (const rawItem of items) {
+      const id = String(rawItem?.id || '').trim();
+      const label = redactStudentPiiFromText(String(rawItem?.label || 'مشاركة بدون اسم')).slice(0, 80);
+      const text = redactStudentPiiFromText(String(rawItem?.text || '')).trim().slice(0, 2200);
+      if (!id || !text) continue;
+
+      const decisionRes: any = await decisionsAi.decisions.create({
+        model: 'gemini-decision-2',
+        input: [{ type: 'text', text: JSON.stringify({ student_response: text }) }],
+        questions: {
+          problem_clarity: {
+            type: 'score',
+            instructions: 'قيّم درجة وضوح التصور الفلسفي والإشكال في إجابة التلميذ داخل `student_response`.',
+            criteria: problemClarityCriteria,
+          },
+          argument_depth: {
+            type: 'score',
+            instructions: 'قيّم عمق التعليل والحجاج في إجابة التلميذ داخل `student_response`.',
+            criteria: argumentDepthCriteria,
+          },
+          representation_profile: {
+            type: 'choice',
+            instructions: 'اختر نمط التمثل الفلسفي الغالب في `student_response`.',
+            criteria: {
+              critical_thinking: 'تفكير نقدي وتساؤل إشكالي وحجاج واضح.',
+              cognitive_curiosity: 'فضول معرفي ورغبة إيجابية في الاكتشاف والفهم.',
+              shallow_thinking: 'تفكير سطحي يكتفي بأحكام جاهزة أو تعميمات عامة.',
+              cognitive_fear: 'تخوف أو قلق من الفلسفة أو شعور بصعوبتها.',
+              other: 'غير واضح أو خارج الأنماط السابقة.',
+            },
+          },
+          intervention_priority: {
+            type: 'choice',
+            instructions: 'حدد أولوية التدخل البيداغوجي لهذه المشاركة.',
+            criteria: {
+              urgent_support: 'تحتاج دعماً وجدانياً ومنهجياً فورياً.',
+              guided_scaffolding: 'تحتاج مرافقة لبناء الإشكال وتطوير الحجاج.',
+              enrichment: 'مشاركة متقدمة مناسبة لأنشطة التعميق وقيادة النقاش.',
+              standard: 'تحتاج متابعة عادية ضمن مسار الدرس.',
+            },
+          },
+          needs_immediate_support: {
+            type: 'noul',
+            instructions: 'هل تُظهر إجابة التلميذ حاجة مباشرة إلى دعم بيداغوجي لطمأنته أو تصحيح عائق معرفي؟',
+            criteria: {
+              true_description: 'تظهر رهبة واضحة أو سوء فهم يعيق الانخراط في الدرس.',
+              false_description: 'لا توجد مؤشرات عائق حاد أو رهبة تعيق المتابعة.',
+            },
+          },
+          shows_critical_questioning: {
+            type: 'noul',
+            instructions: 'هل تتضمن الإجابة مؤشراً واضحاً على التساؤل النقدي أو التمييز بين الأفكار؟',
+          },
+        },
+      });
+
+      const answers = decisionRes?.answers;
+      if (!answers) {
+        const feedback = decisionRes?.prompt_feedback ? JSON.stringify(decisionRes.prompt_feedback) : '';
+        return res.status(400).json({
+          error: `تعذر إرجاع قرارات التقييم لإحدى الإجابات بسبب سياسات السلامة أو مدخلات غير مقبولة. ${feedback}`.trim(),
+        });
+      }
+
+      const problemClarity = toDecisionScoreResult(answers.problem_clarity, problemClarityCriteria);
+      const argumentDepth = toDecisionScoreResult(answers.argument_depth, argumentDepthCriteria);
+      const representationProfile = toDecisionChoiceResult(answers.representation_profile);
+      const interventionPriority = toDecisionChoiceResult(answers.intervention_priority);
+      const needsImmediateSupport = toDecisionNoulResult(answers.needs_immediate_support);
+      const showsCriticalQuestioning = toDecisionNoulResult(answers.shows_critical_questioning);
+
+      if (
+        !problemClarity ||
+        !argumentDepth ||
+        !representationProfile ||
+        !interventionPriority ||
+        !needsImmediateSupport ||
+        !showsCriticalQuestioning
+      ) {
+        return res.status(502).json({ error: 'استجابة خدمة القرارات غير مكتملة. لم يتم توليد نتائج افتراضية.' });
+      }
+
+      const compositeScore = Math.round((problemClarity.normalizedPercent + argumentDepth.normalizedPercent) / 2);
+      evaluations.push({
+        id,
+        label,
+        excerpt: text.slice(0, 180),
+        problemClarity,
+        argumentDepth,
+        representationProfile,
+        interventionPriority,
+        needsImmediateSupport,
+        showsCriticalQuestioning,
+        compositeScore,
+      });
+    }
+
+    evaluations.sort((a, b) => a.compositeScore - b.compositeScore);
+    return res.json({ model: 'gemini-decision-2', evaluations });
+  } catch (error: any) {
+    console.error('Error in POST /api/ai/lab/score-submissions:', error);
+    const mapped = mapGeminiErrorResponse(error, 'فشل تنفيذ التقييم المعياري عبر خدمة القرارات.');
+    return res.status(mapped.httpStatus).json({ error: mapped.error, details: error?.message });
+  }
+});
+
+// 2) Quality & neutrality audit of custom diagnostic form questions using Gemini Decision 2
+app.post('/api/ai/lab/audit-questions', requireTeacherOrAdminAuth, aiRateLimiter, async (req: any, res) => {
+  try {
+    const questions = Array.isArray(req.body?.questions) ? req.body.questions : [];
+    if (questions.length === 0) {
+      return res.status(400).json({ error: 'يرجى تحديد سؤال واحد على الأقل للفحص.' });
+    }
+    if (questions.length > 20) {
+      return res.status(400).json({ error: 'الحد الأقصى للفحص في المرة الواحدة هو 20 سؤالاً.' });
+    }
+
+    const decisionsAi = getDecisionsGeminiClient();
+    if (!decisionsAi) {
+      return res.status(400).json({
+        error: 'مفتاح Gemini API غير مهيأ على الخادم. لا يمكن فحص جودة الأسئلة.',
+      });
+    }
+
+    const cognitiveDepthCriteria = [
+      'سؤال بسيط لجمع معلومة سطحية أو مغلقة جداً',
+      'سؤال فهم أو استيعاب أولي لموقف الطالب',
+      'سؤال تحليلي يستدعي المقارنة أو التعليل',
+      'سؤال إشكالي نقدي يحفز بناء الأطروحة والمحاججة',
+    ];
+
+    const results: QuestionQualityItem[] = [];
+    for (const rawQ of questions) {
+      const id = String(rawQ?.id || '').trim() || `q-${results.length + 1}`;
+      const label = redactStudentPiiFromText(String(rawQ?.label || '')).trim().slice(0, 600);
+      const dimension = String(rawQ?.dimension || 'تقييم عام').trim().slice(0, 80);
+      if (!label) continue;
+
+      const optionsText = Array.isArray(rawQ?.options) && rawQ.options.length > 0
+        ? rawQ.options.map((o: any) => String(o)).join(' | ')
+        : 'بدون اختيارات (مفتوح)';
+
+      const decisionRes: any = await decisionsAi.decisions.create({
+        model: 'gemini-decision-2',
+        input: [
+          {
+            type: 'text',
+            text: JSON.stringify({ question_text: label, dimension, options: optionsText }),
+          },
+        ],
+        questions: {
+          is_clear: {
+            type: 'noul',
+            instructions: 'هل صياغة السؤال في `question_text` واضحة ومفهومة لغوياً ومناسبَة لتلميذ الثانوي التأهيلي؟',
+          },
+          is_neutral: {
+            type: 'noul',
+            instructions: 'هل السؤال محايد وخالٍ من الإيحاء بجواب محدد أو تحيز يوجه التلميذ لإجابة بعينها؟',
+          },
+          cognitive_depth: {
+            type: 'score',
+            instructions: 'قيّم المستوى المعرفي والتفلسفي الذي يستدعيه السؤال داخل `question_text`.',
+            criteria: cognitiveDepthCriteria,
+          },
+          primary_dimension: {
+            type: 'choice',
+            instructions: 'أي بُعد بيداغوجي يناسب هذا السؤال بشكل أدق؟',
+            criteria: {
+              initial_conception: 'التصور الأولي للمفهوم أو المادة',
+              affective: 'البعد الوجداني والشعوري',
+              critical_thinking: 'التفكير النقدي والتساؤل الإشكالي',
+              argumentation: 'الاستدلال والحجاج',
+              discussion_readiness: 'الاستعداد للنقاش والتفاعل',
+              other: 'بُعد عام آخر',
+            },
+          },
+        },
+      });
+
+      const answers = decisionRes?.answers;
+      if (!answers) {
+        return res.status(400).json({ error: 'تعذر فحص أحد الأسئلة بسبب مدخلات غير مقبولة أو سياسة المحتوى.' });
+      }
+
+      const isClear = toDecisionNoulResult(answers.is_clear);
+      const isNeutral = toDecisionNoulResult(answers.is_neutral);
+      const cognitiveDepth = toDecisionScoreResult(answers.cognitive_depth, cognitiveDepthCriteria);
+      const primaryDimension = toDecisionChoiceResult(answers.primary_dimension);
+
+      if (!isClear || !isNeutral || !cognitiveDepth || !primaryDimension) {
+        return res.status(502).json({ error: 'استجابة فحص جودة الأسئلة غير مكتملة.' });
+      }
+
+      const suggestions: string[] = [];
+      if (isClear.probability < 0.7) {
+        suggestions.push('يُستحسن تبسيط صياغة السؤال وتوضيح المقصود بالمفهوم الأساسي.');
+      }
+      if (isNeutral.probability < 0.7) {
+        suggestions.push('راجع العبارة لإزالة أي لفظ موحٍ بإجابة مفضلة وجعلها محايدة.');
+      }
+      if (cognitiveDepth.score < 1.2) {
+        suggestions.push('أضف سؤالاً فرعياً أو طلب تعليل (لماذا؟) لرفع العمق الفلسفي.');
+      }
+      if (suggestions.length === 0) {
+        suggestions.push('صياغة جيدة ومتوازنة وجاهزة للتطبيق التشخيصي.');
+      }
+
+      results.push({
+        id,
+        label,
+        dimension,
+        isClear,
+        isNeutral,
+        cognitiveDepth,
+        primaryDimension,
+        suggestions,
+      });
+    }
+
+    return res.json({ model: 'gemini-decision-2', results });
+  } catch (error: any) {
+    console.error('Error in POST /api/ai/lab/audit-questions:', error);
+    const mapped = mapGeminiErrorResponse(error, 'تعذر فحص جودة الأسئلة عبر خدمة القرارات.');
+    return res.status(mapped.httpStatus).json({ error: mapped.error, details: error?.message });
+  }
+});
+
+// 3) Semantic search & conceptual similarity clustering using Gemini Embedding 2
+app.post('/api/ai/lab/semantic-search', requireTeacherOrAdminAuth, aiRateLimiter, async (req: any, res) => {
+  try {
+    const mode = req.body?.mode === 'cluster' ? 'cluster' : 'search';
+    const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
+    const queryText = redactStudentPiiFromText(String(req.body?.query || '')).trim().slice(0, 600);
+    const threshold = Math.max(0.5, Math.min(0.95, Number(req.body?.threshold ?? 0.76)));
+
+    if (mode === 'search' && !queryText) {
+      return res.status(400).json({ error: 'يرجى كتابة عبارة البحث الدلالي أولاً.' });
+    }
+    if (rawItems.length === 0) {
+      return res.status(400).json({ error: 'لا توجد عناصر متاحة للبحث أو المطابقة حالياً.' });
+    }
+
+    const client = getGeminiClient();
+    if (!client) {
+      return res.status(400).json({
+        error: 'مفتاح Gemini API غير مهيأ على الخادم. لا يمكن تنفيذ البحث الدلالي.',
+      });
+    }
+
+    const sanitizedItems: SemanticSearchCorpusItem[] = rawItems
+      .slice(0, 60)
+      .map((item: any, idx: number) => ({
+        id: String(item?.id || `item-${idx}`).trim(),
+        sourceType:
+          item?.sourceType === 'resource' || item?.sourceType === 'question' || item?.sourceType === 'submission'
+            ? item.sourceType
+            : 'submission',
+        title: redactStudentPiiFromText(String(item?.title || 'عنصر')).trim().slice(0, 140),
+        text: redactStudentPiiFromText(String(item?.text || '')).trim().slice(0, 1000),
+        meta: item?.meta ? redactStudentPiiFromText(String(item.meta)).trim().slice(0, 120) : undefined,
+      }))
+      .filter((item: SemanticSearchCorpusItem) => item.text.length > 0);
+
+    if (sanitizedItems.length === 0) {
+      return res.status(400).json({ error: 'لا توجد نصوص صالحة للتمثيل الدلالي.' });
+    }
+
+    const contentsToEmbed =
+      mode === 'search'
+        ? [queryText, ...sanitizedItems.map((i) => `${i.title}: ${i.text}`)]
+        : sanitizedItems.map((i) => i.text);
+
+    const embedResult: any = await client.models.embedContent({
+      model: 'gemini-embedding-2',
+      contents: contentsToEmbed,
     });
 
-    res.json({ teachers: enriched });
+    const embeddings: Array<{ values?: number[] }> = Array.isArray(embedResult?.embeddings)
+      ? embedResult.embeddings
+      : [];
+
+    if (embeddings.length !== contentsToEmbed.length) {
+      return res.status(502).json({ error: 'استجابة خدمة التمثيل الدلالي غير مكتملة.' });
+    }
+
+    if (mode === 'search') {
+      const queryVec = embeddings[0]?.values || [];
+      const corpusVectors = sanitizedItems.map((item, idx) => ({
+        item,
+        vector: embeddings[idx + 1]?.values || [],
+      }));
+      const hits = rankSemanticResults(queryVec, corpusVectors, 16, 0.25);
+      return res.json({
+        model: 'gemini-embedding-2',
+        mode: 'search',
+        totalIndexed: sanitizedItems.length,
+        hits,
+      });
+    }
+
+    const clusterInput = sanitizedItems.map((item, idx) => ({
+      id: item.id,
+      label: item.title,
+      excerpt: item.text.slice(0, 200),
+      vector: embeddings[idx]?.values || [],
+    }));
+    const clusters = clusterSimilarItems(clusterInput, threshold);
+    return res.json({
+      model: 'gemini-embedding-2',
+      mode: 'cluster',
+      totalIndexed: sanitizedItems.length,
+      thresholdPercent: Math.round(threshold * 100),
+      clusters,
+    });
+  } catch (error: any) {
+    console.error('Error in POST /api/ai/lab/semantic-search:', error);
+    const mapped = mapGeminiErrorResponse(error, 'فشل تنفيذ البحث الدلالي أو المطابقة المفاهيمية.');
+    return res.status(mapped.httpStatus).json({ error: mapped.error, details: error?.message });
+  }
+});
+
+// 4) Instant session-only document analysis (.pdf, .docx, .xlsx, .pptx) — NO persistent storage
+app.post(
+  '/api/ai/lab/analyze-document',
+  express.json({ limit: '16mb' }),
+  requireTeacherOrAdminAuth,
+  aiRateLimiter,
+  async (req: any, res) => {
+    let uploadedFileName: string | null = null;
+    const client = getGeminiClient();
+
+    try {
+      const fileName = String(req.body?.fileName || '').trim();
+      const mimeType = String(req.body?.mimeType || '').trim();
+      const base64Data = String(req.body?.base64Data || '').trim();
+      const promptText = redactStudentPiiFromText(String(req.body?.prompt || '')).trim().slice(0, 1500);
+      const taskLabel = String(req.body?.taskLabel || 'تحليل تربوي مخصص').trim().slice(0, 80);
+
+      if (!base64Data) {
+        return res.status(400).json({ error: 'بيانات الملف مفقودة.' });
+      }
+
+      const byteLength = estimateBase64ByteLength(base64Data);
+      const validation = validateDocumentUpload({ fileName, mimeType, byteLength });
+      if (!validation.ok || !validation.normalizedMimeType || !validation.safeFileName) {
+        return res.status(400).json({ error: validation.error || 'ملف غير صالح.' });
+      }
+
+      if (!client) {
+        return res.status(400).json({
+          error: 'مفتاح Gemini API غير مهيأ على الخادم. لا يمكن تحليل الوثيقة.',
+        });
+      }
+
+      const effectivePrompt =
+        promptText ||
+        'حلّل هذه الوثيقة التربوية وقدّم ملخصاً منظماً يتضمن المحاور الرئيسية، المفاهيم الفلسفية الأساسية، واقتراحات عملية للاستثمار داخل القسم.';
+
+      const systemInstruction = `أنت مفتش وخبير ديدكتيك مادة الفلسفة في التعليم الثانوي التأهيلي المغربي.
+حلّل الوثيقة المرفقة بدقة وموضوعية باللغة العربية الفصحى، واستند فقط إلى مضمون الوثيقة الفعلي دون اختلاق معلومات.
+رتب المخرجات في نقاط وعناوين واضحة جاهزة للاستخدام المباشر في القسم أو الاجتماع التربوي.`;
+
+      let interaction: any;
+      if (validation.normalizedMimeType === 'application/pdf') {
+        interaction = await client.interactions.create({
+          model: 'gemini-helium',
+          system_instruction: systemInstruction,
+          input: [
+            {
+              type: 'document',
+              mime_type: 'application/pdf',
+              data: base64Data,
+            },
+            {
+              type: 'text',
+              text: effectivePrompt,
+            },
+          ],
+          store: false,
+        });
+      } else {
+        // Office formats (.docx, .xlsx, .pptx): attempt inline document, then Files API fallback with immediate cleanup
+        try {
+          interaction = await client.interactions.create({
+            model: 'gemini-helium',
+            system_instruction: systemInstruction,
+            input: [
+              {
+                type: 'document',
+                mime_type: validation.normalizedMimeType as any,
+                data: base64Data,
+              },
+              {
+                type: 'text',
+                text: effectivePrompt,
+              },
+            ],
+            store: false,
+          });
+        } catch (inlineErr) {
+          const buffer = Buffer.from(base64Data, 'base64');
+          const fileRef: any = await client.files.upload({
+            file: new Blob([new Uint8Array(buffer)], { type: validation.normalizedMimeType }),
+            config: { mimeType: validation.normalizedMimeType },
+          });
+          uploadedFileName = fileRef?.name || null;
+          if (!fileRef?.uri) {
+            throw inlineErr;
+          }
+          interaction = await client.interactions.create({
+            model: 'gemini-helium',
+            system_instruction: systemInstruction,
+            input: [
+              {
+                type: 'document',
+                uri: fileRef.uri,
+                mime_type: validation.normalizedMimeType as any,
+              },
+              {
+                type: 'text',
+                text: effectivePrompt,
+              },
+            ],
+            store: false,
+          });
+        }
+      }
+
+      const analysisText = String(interaction?.output_text || '').trim();
+      if (!analysisText) {
+        return res.status(502).json({ error: 'تعذر استخراج تحليل نصي من الوثيقة المرفوعة.' });
+      }
+
+      return res.json({
+        model: 'gemini-helium',
+        fileName: validation.safeFileName,
+        mimeType: validation.normalizedMimeType,
+        sizeBytes: byteLength,
+        taskLabel,
+        analysisText,
+        analyzedAt: new Date().toISOString(),
+      });
+    } catch (error: any) {
+      console.error('Error in POST /api/ai/lab/analyze-document:', error);
+      const mapped = mapGeminiErrorResponse(
+        error,
+        'تعذر تحليل هذه الوثيقة حالياً. يُنصح بتجربة حفظها بصيغة PDF ثم إعادة الرفع.'
+      );
+      return res.status(mapped.httpStatus).json({ error: mapped.error, details: error?.message });
+    } finally {
+      if (uploadedFileName && client) {
+        try {
+          await client.files.delete({ name: uploadedFileName });
+        } catch {
+          // Best-effort cleanup of temporary uploaded office file
+        }
+      }
+    }
+  }
+);
+
+// 5) Grounded pedagogical web search via Gemini Helium + google_search tool
+app.post('/api/ai/lab/web-search', requireTeacherOrAdminAuth, aiRateLimiter, async (req: any, res) => {
+  try {
+    const query = redactStudentPiiFromText(String(req.body?.query || '')).trim().slice(0, 800);
+    if (!query) {
+      return res.status(400).json({ error: 'يرجى كتابة سؤال أو موضوع البحث أولاً.' });
+    }
+
+    const client = getGeminiClient();
+    if (!client) {
+      return res.status(400).json({
+        error: 'مفتاح Gemini API غير مهيأ على الخادم. لا يمكن تنفيذ البحث بالويب.',
+      });
+    }
+
+    const interaction: any = await client.interactions.create({
+      model: 'gemini-helium',
+      system_instruction:
+        'أنت باحث بيداغوجي متخصص في مادة الفلسفة والديدكتيك. أجب باللغة العربية الفصحى بدقة وبشكل منظم وموجز، واستند إلى مصادر الويب الموثقة المتاحة من البحث.',
+      input: query,
+      tools: [{ type: 'google_search' }],
+      store: false,
+    });
+
+    const answerText = String(interaction?.output_text || '').trim();
+    if (!answerText) {
+      return res.status(502).json({ error: 'لم يتم إرجاع نتيجة صالحة من البحث المدعوم بالويب.' });
+    }
+
+    const sources = extractUrlCitationsFromInteraction(interaction);
+    return res.json({
+      model: 'gemini-helium',
+      answerText,
+      sources,
+      searchedAt: new Date().toISOString(),
+    });
+  } catch (error: any) {
+    console.error('Error in POST /api/ai/lab/web-search:', error);
+    const mapped = mapGeminiErrorResponse(error, 'فشل تنفيذ البحث التربوي المدعوم بالويب.');
+    return res.status(mapped.httpStatus).json({ error: mapped.error, details: error?.message });
+  }
+});
+
+// ==================== ADMIN SPECIFIC ROUTING ====================
+
+// Privacy-safe anonymized overview for Platform Admin (ZERO reads of private sessions or student submissions)
+app.get('/api/admin/overview', requireAdminAuth, async (_req, res) => {
+  try {
+    const teachers = await loadTeachers();
+    const activeTeachersCount = teachers.filter((t) => !t.isDisabled).length;
+    const disabledTeachersCount = teachers.filter((t) => Boolean(t.isDisabled)).length;
+
+    const institutionMap = new Map<string, { name: string; teachersCount: number; provinces: Set<string> }>();
+    const provinceSet = new Set<string>();
+    for (const t of teachers) {
+      const province = String(t.province || '').trim();
+      if (province) provinceSet.add(province);
+      const schoolName = String(t.school || '').trim();
+      if (!schoolName) continue;
+      const existing = institutionMap.get(schoolName) || {
+        name: schoolName,
+        teachersCount: 0,
+        provinces: new Set<string>(),
+      };
+      existing.teachersCount += 1;
+      if (province) existing.provinces.add(province);
+      institutionMap.set(schoolName, existing);
+    }
+
+    const institutions = Array.from(institutionMap.values())
+      .map((item) => ({
+        name: item.name,
+        teachersCount: item.teachersCount,
+        provinces: Array.from(item.provinces),
+      }))
+      .sort((a, b) => b.teachersCount - a.teachersCount || a.name.localeCompare(b.name, 'ar'));
+
+    res.json({
+      generatedAt: new Date().toISOString(),
+      teachersCount: teachers.length,
+      activeTeachersCount,
+      disabledTeachersCount,
+      schoolsCount: institutions.length,
+      provincesCount: provinceSet.size,
+      institutions,
+      privateAggregates: {
+        status: 'unavailable',
+        reason: 'no_verified_aggregated_source',
+        sessionsCount: null,
+        submissionsCount: null,
+        studentsCount: null,
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ error: 'فشل جلب الملخص الإداري المجمّع.' });
+  }
+});
+
+// Admin queries registered teacher accounts ONLY (Phase B0: no reading of private sessions/submissions)
+app.get('/api/admin/teachers', requireAdminAuth, async (_req, res) => {
+  try {
+    const teachers = await loadTeachers();
+
+    const sanitized = teachers.map((t) => ({
+      ...t,
+      sessionsCount: null,
+      studentsCount: null,
+      statsAvailability: 'unavailable',
+    }));
+
+    res.json({ teachers: sanitized });
   } catch (err) {
     res.status(500).json({ error: 'فشل جلب قائمة الأساتذة.' });
   }
@@ -3927,56 +5479,104 @@ app.put('/api/reports/:id', requireAdminAuth, async (req, res) => {
   }
 });
 
-// GET Public Statistics for SaaS Counters on Landing Page
-app.get('/api/public/stats', publicReadRateLimiter, async (req, res) => {
+// ==================== PUBLIC CONTACT MESSAGES ROUTING ====================
+
+app.post('/api/contact', publicReadRateLimiter, async (req, res) => {
   try {
-    const teachers = await loadTeachers();
-    const sessions = await loadSessions();
-    const submissions = await loadSubmissions();
+    const { name, email, subject, message } = req.body || {};
+    const cleanName = String(name || '').trim().slice(0, 120);
+    const cleanEmail = String(email || '').trim().toLowerCase().slice(0, 200);
+    const cleanSubject = String(subject || '').trim().slice(0, 200);
+    const cleanMessage = String(message || '').trim().slice(0, 3000);
 
-    const schoolsSet = new Set<string>();
-    teachers.forEach((t) => {
-      if (t.school) schoolsSet.add(t.school.trim());
-    });
-    sessions.forEach((s) => {
-      if (s.institution) schoolsSet.add(s.institution.trim());
-    });
+    if (!cleanName || !cleanEmail || !cleanSubject || !cleanMessage) {
+      return res.status(400).json({ error: 'يرجى تعبئة الاسم والبريد الإلكتروني والموضوع ومضمون الرسالة.' });
+    }
+    if (!isValidEmailAddress(cleanEmail)) {
+      return res.status(400).json({ error: 'صيغة البريد الإلكتروني غير صالحة.' });
+    }
 
-    const numTeachers = Math.max(teachers.length, 12);
-    const numSchools = Math.max(schoolsSet.size, 8);
-    const numSessions = Math.max(sessions.length, 24);
-    const numSubmissions = Math.max(submissions.length, 156);
-
-    const studentNames = new Set<string>();
-    submissions.forEach((sub) => {
-      const name = sub.studentName || sub.student_name;
-      if (name) studentNames.add(name.trim().toLowerCase());
-    });
-    const numStudents = Math.max(studentNames.size, 142);
-
-    const resultStats = {
-      teachersCount: numTeachers,
-      schoolsCount: numSchools,
-      sessionsCount: numSessions,
-      submissionsCount: numSubmissions,
-      studentsCount: numStudents,
+    const existing = await loadContactMessages();
+    const newMsg: ContactMessage = {
+      id: `MSG-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
+      name: cleanName,
+      email: cleanEmail,
+      subject: cleanSubject,
+      message: cleanMessage,
+      status: 'new',
+      createdAt: new Date().toISOString(),
     };
 
-    syncStatsToFirestore(resultStats).catch((err) => {
-      console.error('Async stats sync error:', err);
-    });
-
-    return res.json(resultStats);
+    existing.unshift(newMsg);
+    await saveContactMessages(existing.slice(0, 1000));
+    res.json({ success: true, contactMessage: newMsg });
   } catch (err) {
-    console.error('Error serving public stats:', err);
-    return res.json({
-      teachersCount: 12,
-      schoolsCount: 8,
-      sessionsCount: 24,
-      submissionsCount: 156,
-      studentsCount: 142,
-    });
+    console.error('Error saving public contact message:', err);
+    res.status(500).json({ error: 'تعذر حفظ رسالة التواصل حالياً.' });
   }
+});
+
+app.get('/api/contact', requireAdminAuth, async (_req, res) => {
+  try {
+    const messages = await loadContactMessages();
+    const sorted = messages.sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    );
+    res.json({ contactMessages: sorted });
+  } catch (err) {
+    res.status(500).json({ error: 'فشل جلب رسائل التواصل.' });
+  }
+});
+
+app.put('/api/contact/:id', requireAdminAuth, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { status } = req.body || {};
+    if (!status || !['new', 'read', 'archived'].includes(status)) {
+      return res.status(400).json({ error: 'حالة الرسالة غير صالحة.' });
+    }
+
+    const messages = await loadContactMessages();
+    const idx = messages.findIndex((m) => m.id.toUpperCase() === String(id).toUpperCase());
+    if (idx === -1) {
+      return res.status(404).json({ error: 'الرسالة غير موجودة.' });
+    }
+
+    messages[idx].status = status;
+    await saveContactMessages(messages);
+    res.json({ success: true, contactMessage: messages[idx] });
+  } catch (err) {
+    res.status(500).json({ error: 'فشل تحديث حالة الرسالة.' });
+  }
+});
+
+app.delete('/api/contact/:id', requireAdminAuth, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const messages = await loadContactMessages();
+    const filtered = messages.filter((m) => m.id.toUpperCase() !== String(id).toUpperCase());
+    if (filtered.length === messages.length) {
+      return res.status(404).json({ error: 'الرسالة غير موجودة.' });
+    }
+    await saveContactMessages(filtered);
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: 'فشل حذف الرسالة.' });
+  }
+});
+
+// GET Public Statistics (Phase B0.2: no hardcoded floors, no fake fallbacks, local JSON is NOT treated as verified cloud stats)
+app.get('/api/public/stats', publicReadRateLimiter, async (_req, res) => {
+  return res.status(200).json({
+    available: false,
+    source: 'unavailable',
+    reason: 'no_verified_cloud_aggregate_source',
+    teachersCount: null,
+    schoolsCount: null,
+    sessionsCount: null,
+    submissionsCount: null,
+    studentsCount: null,
+  });
 });
 
 // GET Landing Page config (Admin & Public)
@@ -4102,10 +5702,11 @@ app.get('/api/notifications/settings', requireTeacherOrAdminAuth, async (req: an
   try {
     const actor = req.authActor;
     const requestedEmail = String(req.query.email || '').toLowerCase().trim();
-    if (requestedEmail && actor.role !== 'admin' && requestedEmail !== actor.email) {
+    // Phase B0.2: Notification settings are strictly private to the account owner (even for platform admins).
+    if (requestedEmail && requestedEmail !== actor.email) {
       return res.status(403).json({ error: 'غير مصرح بالوصول إلى إعدادات أستاذ آخر.' });
     }
-    const targetEmail = (requestedEmail && actor.role === 'admin' ? requestedEmail : actor.email).toLowerCase().trim();
+    const targetEmail = actor.email.toLowerCase().trim();
     const list = await loadNotificationSettingsList();
     const found = list.find((s) => s.teacherEmail.toLowerCase().trim() === targetEmail);
     const settings = found || getDefaultTeacherNotificationSettings(actor.teacherId, targetEmail);
@@ -4273,30 +5874,40 @@ app.post('/api/notifications/disconnect', requireTeacherOrAdminAuth, async (req:
   }
 });
 
-app.post('/api/notifications/test-email', requireTeacherOrAdminAuth, async (req: any, res) => {
+app.post('/api/notifications/test-email', requireTeacherOrAdminAuth, messagingRateLimiter, async (req: any, res) => {
   try {
     const actor = req.authActor;
-    const targetEmailAddress = String(req.body?.email || '').trim();
-    if (!isValidEmailAddress(targetEmailAddress)) {
-      return res.status(400).json({ error: 'يرجى إدخال بريد إلكتروني صحيح لإرسال رسالة الاختبار.' });
+    const actorEmail = String(actor.email || '').toLowerCase().trim();
+    if (!isValidEmailAddress(actorEmail)) {
+      return res.status(403).json({ error: 'لا يتوفر بريد إلكتروني موثق مرتبط بهذا الحساب.' });
     }
+    // Phase B0.4: Only allow sending test email to the authenticated account's own email address.
+    const requestedEmail = String(req.body?.email || '').trim().toLowerCase();
+    if (requestedEmail && requestedEmail !== actorEmail) {
+      return res.status(403).json({
+        error: 'غير مصرح بإرسال رسائل اختبار إلى بريد إلكتروني مختلف عن بريد الحساب المصادق عليه.',
+      });
+    }
+    const targetEmailAddress = actorEmail;
 
-    const result = await sendPedagogicalEmail({
+    const sendEmail = activeSecurityHooks.sendEmail || defaultHooks.sendEmail!;
+    const result = await sendEmail({
       to: targetEmailAddress,
       subject: '[PhiloScan] رسالة اختبار ربط الإشعارات التربوية',
       textBody:
-        'مرحباً، هذه رسالة اختبار حقيقية من نظام الإشعارات التربوية الذكية في منصة فِيلوسكان (PhiloScan) لتأكيد صلاحية ربط البريد الإلكتروني.',
+        'مرحباً، هذه رسالة اختبار من نظام الإشعارات التربوية في منصة فِيلوسكان (PhiloScan). ملاحظة: نجاح الإرسال لا يمثل إثباتاً منفصلاً لملكية البريد.',
       htmlBody:
-        '<div dir="rtl" style="font-family:Tahoma,Arial,sans-serif;padding:20px;background:#f8fafc;"><div style="max-width:540px;margin:0 auto;background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:20px;"><h3 style="color:#0284c7;margin-top:0;">فِيلوسكان | PhiloScan</h3><p style="font-size:14px;color:#0f172a;">تم التحقق بنجاح من ربط بريدك الإلكتروني بنظام الإشعارات التربوية الذكية.</p></div></div>'
+        '<div dir="rtl" style="font-family:Tahoma,Arial,sans-serif;padding:20px;background:#f8fafc;"><div style="max-width:540px;margin:0 auto;background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:20px;"><h3 style="color:#0284c7;margin-top:0;">فِيلوسكان | PhiloScan</h3><p style="font-size:14px;color:#0f172a;">رسالة اختبار ربط الإشعارات التربوية بحسابك في المنصة.</p></div></div>'
     });
 
     if (result.ok) {
       const list = await loadNotificationSettingsList();
-      const idx = list.findIndex((s) => s.teacherEmail.toLowerCase().trim() === actor.email);
-      const current = idx >= 0 ? list[idx] : getDefaultTeacherNotificationSettings(actor.teacherId, actor.email);
+      const idx = list.findIndex((s) => s.teacherEmail.toLowerCase().trim() === actorEmail);
+      const current = idx >= 0 ? list[idx] : getDefaultTeacherNotificationSettings(actor.teacherId, actorEmail);
+      // Phase B0.4: Do NOT set verified: true solely because a test email was dispatched.
       current.emailConfig = {
         address: targetEmailAddress,
-        verified: true,
+        verified: false,
         lastTestAt: new Date().toISOString()
       };
       current.updatedAt = new Date().toISOString();
@@ -4310,8 +5921,10 @@ app.post('/api/notifications/test-email', requireTeacherOrAdminAuth, async (req:
       success: result.ok,
       deliveryStatus: result.status,
       provider: result.provider,
+      verified: false,
+      ownershipVerified: false,
       message: result.ok
-        ? 'تم إرسال رسالة الاختبار إلى بريدك الإلكتروني بنجاح.'
+        ? 'تم إرسال رسالة الاختبار إلى بريد حسابك المصادق عليه. تبقى حالة التوثيق غير مؤكدة دون تحقق مستقل.'
         : result.errorMessage || 'تعذر إرسال رسالة الاختبار.',
       providerStatus: getNotificationProviderStatus()
     });
@@ -4321,11 +5934,11 @@ app.post('/api/notifications/test-email', requireTeacherOrAdminAuth, async (req:
   }
 });
 
-app.post('/api/notifications/test-whatsapp', requireTeacherOrAdminAuth, async (req: any, res) => {
+app.post('/api/notifications/test-whatsapp', requireTeacherOrAdminAuth, messagingRateLimiter, async (req: any, res) => {
   try {
-    const actor = req.authActor;
     const countryCode = String(req.body?.countryCode || '+212').trim();
     const phoneNumber = String(req.body?.phoneNumber || '').trim();
+    // Phase B0.4.1: consentAccepted records user preference only and does NOT prove phone ownership.
     const consentAccepted = Boolean(req.body?.consentAccepted);
 
     if (!consentAccepted) {
@@ -4337,41 +5950,18 @@ app.post('/api/notifications/test-whatsapp', requireTeacherOrAdminAuth, async (r
       return res.status(400).json({ error: normalized.error || 'رقم الهاتف غير صالح.' });
     }
 
-    const result = await sendPedagogicalWhatsApp({
+    // Phase B0.4.1: No independent phone ownership verification exists yet (no OTP/verified phone claim).
+    // Disable outbound WhatsApp test dispatch completely until independent verification is implemented.
+    // Never invoke the WhatsApp provider, and never claim verified: true or ownershipVerified: true.
+    return res.status(503).json({
+      success: false,
+      deliveryStatus: 'verification_required',
       e164Phone: normalized.e164Phone,
-      messageText:
-        'PhiloScan | رسالة اختبار حقيقية لتأكيد ربط خدمة الإشعارات التربوية الذكية بحساب الأستاذ.'
-    });
-
-    if (result.ok) {
-      const nowIso = new Date().toISOString();
-      const list = await loadNotificationSettingsList();
-      const idx = list.findIndex((s) => s.teacherEmail.toLowerCase().trim() === actor.email);
-      const current = idx >= 0 ? list[idx] : getDefaultTeacherNotificationSettings(actor.teacherId, actor.email);
-      current.whatsappConfig = {
-        countryCode: normalized.cleanCountryCode,
-        phoneNumber: normalized.cleanPhoneNumber,
-        e164Phone: normalized.e164Phone,
-        consentAccepted: true,
-        consentTimestamp: current.whatsappConfig.consentTimestamp || nowIso,
-        verified: true,
-        lastTestAt: nowIso
-      };
-      current.updatedAt = nowIso;
-      if (idx >= 0) list[idx] = current;
-      else list.push(current);
-      await saveNotificationSettingsList(list);
-    }
-
-    const statusCode = result.ok ? 200 : result.status === 'not_configured' ? 422 : 502;
-    res.status(statusCode).json({
-      success: result.ok,
-      deliveryStatus: result.status,
-      e164Phone: normalized.e164Phone,
-      message: result.ok
-        ? 'تم إرسال رسالة الاختبار عبر WhatsApp Business Cloud API بنجاح.'
-        : result.errorMessage || 'تعذر إرسال رسالة الاختبار عبر WhatsApp.',
-      providerStatus: getNotificationProviderStatus()
+      verified: false,
+      ownershipVerified: false,
+      error:
+        'إرسال رسائل اختبار WhatsApp معطّل مؤقتاً إلى حين توفر آلية تحقق مستقلة من ملكية رقم الهاتف. الموافقة المعلنة لا تثبت الملكية.',
+      providerStatus: getNotificationProviderStatus(),
     });
   } catch (err) {
     console.error('Error testing WhatsApp notification:', err);
@@ -4383,15 +5973,14 @@ app.get('/api/notifications', requireTeacherOrAdminAuth, async (req: any, res) =
   try {
     const actor = req.authActor;
     const requestedEmail = String(req.query.email || '').toLowerCase().trim();
-    if (requestedEmail && actor.role !== 'admin' && requestedEmail !== actor.email) {
+    // Phase B0.2: Notifications are strictly owner-scoped (no admin cross-teacher reads).
+    if (requestedEmail && requestedEmail !== actor.email) {
       return res.status(403).json({ error: 'غير مصرح بالوصول إلى إشعارات أستاذ آخر.' });
     }
     const all = await loadNotificationsList();
-    const scoped = (
-      actor.role === 'admin' && !requestedEmail
-        ? all
-        : all.filter((n) => n.teacherEmail.toLowerCase().trim() === (requestedEmail || actor.email))
-    ).filter((n) => n.deliveryLog?.inApp !== false);
+    const scoped = all
+      .filter((n) => n.teacherEmail.toLowerCase().trim() === actor.email.toLowerCase().trim())
+      .filter((n) => n.deliveryLog?.inApp !== false);
 
     scoped.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
     res.json({
@@ -4411,14 +6000,39 @@ app.post('/api/notifications/evaluate-session', requireTeacherOrAdminAuth, async
     if (!sessionId) {
       return res.status(400).json({ error: 'معرف الجلسة مطلوب لإجراء الفحص البيداغوجي.' });
     }
-    const sessions = await loadSessions();
-    const session = sessions.find((s) => s.sessionId.toUpperCase() === sessionId);
-    if (!session) {
-      return res.status(404).json({ error: 'الجلسة غير موجودة.' });
+
+    // Phase B0.2: Verify ownership strictly from authenticated Firebase ID Token and never bypass for admin.
+    const idToken = typeof actor.firebaseIdToken === 'string' ? actor.firebaseIdToken : '';
+    if (!idToken || idToken.split('.').length !== 3) {
+      return res.status(403).json({ error: 'يتطلب تقييم الجلسة رمز مصادقة Firebase موثقاً لإثبات ملكيتها.' });
     }
-    if (actor.role !== 'admin' && session.teacherEmail.toLowerCase().trim() !== actor.email) {
+
+    const fetchDoc = activeSecurityHooks.fetchFirestoreDoc || defaultHooks.fetchFirestoreDoc!;
+    const sessRes = await fetchDoc(`sessions/${sessionId}`, idToken);
+    if (sessRes.status === 403) {
       return res.status(403).json({ error: 'غير مصرح بتحليل جلسة أستاذ آخر.' });
     }
+    if (sessRes.status === 0 || sessRes.status >= 500) {
+      return res.status(503).json({ error: 'تعذر التحقق من ملكية الجلسة عبر Firestore حالياً.' });
+    }
+    // Phase B0.4: Stop immediately if Firestore session is missing (404).
+    // Never fall back to local JSON sessions to substitute missing cloud ownership proof.
+    if (!sessRes.ok || !sessRes.data) {
+      return res.status(404).json({ error: 'الجلسة غير موجودة في Firestore.' });
+    }
+    if (!isActorOwnerOfRecord(actor, sessRes.data)) {
+      return res.status(403).json({ error: 'غير مصرح بتحليل جلسة أستاذ آخر.' });
+    }
+
+    // Phase B0.4.1: Construct evaluated session exclusively from verified Firestore record
+    // (never fall back to or merge local sessions.json data).
+    const session: DiagnosticSession = {
+      ...(sessRes.data as any),
+      sessionId,
+      title: String(sessRes.data.title || sessRes.data.sessionTitle || sessionId),
+      teacherId: String(sessRes.data.teacherId || sessRes.data.teacher_id || '').trim(),
+      teacherEmail: String(sessRes.data.teacherEmail || sessRes.data.teacher_email || '').toLowerCase().trim(),
+    } as DiagnosticSession;
     const submissions = await loadSubmissions();
     const sessionSubs = submissions.filter(
       (s: any) => String(s.sessionId || s.session_id || '').toUpperCase().trim() === sessionId
@@ -4450,7 +6064,8 @@ app.patch('/api/notifications/mark-all-read', requireTeacherOrAdminAuth, async (
     const nowIso = new Date().toISOString();
     let changed = false;
     const updated = all.map((n) => {
-      if (actor.role === 'admin' || n.teacherEmail.toLowerCase().trim() === actor.email) {
+      // Phase B0.2: Only mark the authenticated owner's notifications as read (never admin wildcard).
+      if (n.teacherEmail.toLowerCase().trim() === actor.email.toLowerCase().trim()) {
         if (!n.isRead) {
           changed = true;
           return { ...n, isRead: true, readAt: nowIso };
@@ -4474,7 +6089,7 @@ app.patch('/api/notifications/:id/read', requireTeacherOrAdminAuth, async (req: 
     if (idx === -1) {
       return res.status(404).json({ error: 'الإشعار غير موجود.' });
     }
-    if (actor.role !== 'admin' && all[idx].teacherEmail.toLowerCase().trim() !== actor.email) {
+    if (all[idx].teacherEmail.toLowerCase().trim() !== actor.email.toLowerCase().trim()) {
       return res.status(403).json({ error: 'غير مصرح بتعديل إشعار أستاذ آخر.' });
     }
     all[idx].isRead = true;
@@ -4495,7 +6110,7 @@ app.delete('/api/notifications/:id', requireTeacherOrAdminAuth, async (req: any,
     if (!target) {
       return res.json({ success: true });
     }
-    if (actor.role !== 'admin' && target.teacherEmail.toLowerCase().trim() !== actor.email) {
+    if (target.teacherEmail.toLowerCase().trim() !== actor.email.toLowerCase().trim()) {
       return res.status(403).json({ error: 'غير مصرح بحذف إشعار أستاذ آخر.' });
     }
     await saveNotificationsList(all.filter((n) => n.id !== id));
@@ -4515,14 +6130,20 @@ const isProductionRuntime =
   (process.env.NODE_ENV === 'production' && !isRunningTsSource);
 
 const healthHandler = (_req: express.Request, res: express.Response) => {
+  const providers = getNotificationProviderStatus();
   res.status(200).json({
     ok: true,
     status: 'healthy',
     service: 'philoscan',
     port: PORT,
     environment: isProductionRuntime ? 'production' : 'development',
+    uptimeSeconds: Math.round(process.uptime()),
     geminiConfigured: Boolean(getGeminiClient()),
     firebaseConfigured: Boolean(firebaseApiKey),
+    hmacSecretConfigured: isPersistentHmacSecretConfigured(),
+    emailNotificationsEnabled: Boolean(providers.email.configured),
+    whatsappNotificationsEnabled: Boolean(providers.whatsapp.configured),
+    ephemeralDataWarning: isProductionRuntime,
     timestamp: new Date().toISOString()
   });
 };
@@ -4557,46 +6178,10 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`PhiloScan Educational Platform is active on: http://0.0.0.0:${PORT} (${isProduction ? 'production' : 'development'})`);
-    
-    // Initial sync of stats to Firestore on startup after the server has launched
-    setTimeout(async () => {
-      try {
-        console.log("Triggering automatic server statistics sync to Firestore...");
-        const teachers = await loadTeachers();
-        const sessions = await loadSessions();
-        const submissions = await loadSubmissions();
-
-        const schoolsSet = new Set<string>();
-        teachers.forEach(t => { if (t.school) schoolsSet.add(t.school.trim()); });
-        sessions.forEach(s => { if (s.institution) schoolsSet.add(s.institution.trim()); });
-
-        const numTeachers = Math.max(teachers.length, 12);
-        const numSchools = Math.max(schoolsSet.size, 8);
-        const numSessions = Math.max(sessions.length, 24);
-        const numSubmissions = Math.max(submissions.length, 156);
-
-        const studentNames = new Set<string>();
-        submissions.forEach(sub => {
-          const name = sub.studentName || sub.student_name;
-          if (name) studentNames.add(name.trim().toLowerCase());
-        });
-        const numStudents = Math.max(studentNames.size, 142);
-
-        await syncStatsToFirestore({
-          teachersCount: numTeachers,
-          schoolsCount: numSchools,
-          sessionsCount: numSessions,
-          submissionsCount: numSubmissions,
-          studentsCount: numStudents
-        });
-      } catch (err) {
-        console.error("Startup stats sync failed:", err);
-      }
-    }, 4000);
   });
 }
 
-export { app, startServer };
+export { app, startServer, generateContentWithRetry, performAIBasedAnalysis };
 
 const shouldAutoStart =
   process.env.PHILOSCAN_DISABLE_AUTO_LISTEN !== '1' &&

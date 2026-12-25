@@ -79,7 +79,9 @@ export async function fetchFirestoreDocWithToken(
     .split('/')
     .map((seg) => encodeURIComponent(seg))
     .join('/');
-  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+  const emulatorHost = (process.env.FIRESTORE_EMULATOR_HOST || '').trim();
+  const restBase = emulatorHost ? `http://${emulatorHost}/v1` : 'https://firestore.googleapis.com/v1';
+  const url = `${restBase}/projects/${encodeURIComponent(
     projectId
   )}/databases/${encodeURIComponent(firestoreDatabaseId)}/documents/${encodedPath}`;
 
@@ -133,9 +135,15 @@ export async function isAdminActiveViaRest(
     // Fails closed if user's teacher record is disabled
     return false;
   }
-  if (cleanEmail === 'phillofikr@gmail.com') {
+  // Authoritative check: Firebase UID mapped to /admins/{uid} document
+  const adminDoc = await fetchFirestoreDocWithToken(`admins/${uid}`, idToken, fetchImpl);
+  if (adminDoc.ok && adminDoc.data) {
+    return adminDoc.data.isDisabled === false;
+  }
+  // TRANSITIONAL_BOOTSTRAP_ADMIN_EMAIL: retained strictly to avoid locking out the platform owner
+  // before /admins/{uid} is provisioned and verified. Never grants access if teacher/admin doc is disabled.
+  if (adminDoc.status === 404 && cleanEmail === 'phillofikr@gmail.com') {
     return true;
   }
-  const adminDoc = await fetchFirestoreDocWithToken(`admins/${uid}`, idToken, fetchImpl);
-  return Boolean(adminDoc.ok && adminDoc.data && adminDoc.data.isDisabled === false);
+  return false;
 }

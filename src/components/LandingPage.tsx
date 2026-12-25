@@ -39,6 +39,7 @@ import {
 
 import { doc, getDoc } from 'firebase/firestore';
 import { auth, db, getTeacherRequestHeaders } from '../lib/firebase';
+import { normalizeSessionCodeInput } from '../lib/sessionCode';
 import WelcomeSection from './WelcomeSection';
 
 interface LandingPageProps {
@@ -121,22 +122,38 @@ export default function LandingPage({ onNavigate, onShowToast }: LandingPageProp
   const [isLoading, setIsLoading] = useState(true);
   const [isAdmin, setIsAdmin] = useState(false);
   
-  // Real stats state
-  const [stats, setStats] = useState({
-    teachersCount: 12,
-    schoolsCount: 8,
-    sessionsCount: 24,
-    submissionsCount: 156,
-    studentsCount: 142
+  // Verified statistics state (Phase B0.2: no hardcoded fallback counts)
+  const [stats, setStats] = useState<{
+    available: boolean;
+    source: string;
+    teachersCount: number | null;
+    schoolsCount: number | null;
+    sessionsCount: number | null;
+    submissionsCount: number | null;
+    studentsCount: number | null;
+  }>({
+    available: false,
+    source: 'unavailable',
+    teachersCount: null,
+    schoolsCount: null,
+    sessionsCount: null,
+    submissionsCount: null,
+    studentsCount: null
   });
 
   // Animated numbers state
-  const [animatedStats, setAnimatedStats] = useState({
-    teachers: 0,
-    schools: 0,
-    sessions: 0,
-    submissions: 0,
-    students: 0
+  const [animatedStats, setAnimatedStats] = useState<{
+    teachers: number | null;
+    schools: number | null;
+    sessions: number | null;
+    submissions: number | null;
+    students: number | null;
+  }>({
+    teachers: null,
+    schools: null,
+    sessions: null,
+    submissions: null,
+    students: null
   });
 
   // Edit Panel States
@@ -193,36 +210,57 @@ export default function LandingPage({ onNavigate, onShowToast }: LandingPageProp
           setEditForm(confData);
         }
 
-        // Fetch Statistics from Firestore (short race timeout) with fallback to server API
+        // Fetch verified public statistics (Phase B0.2: never invent fallback numbers or trust unverified client cache)
         try {
-          const statsDocRef = doc(db, 'stats', 'public');
-          const timeoutPromise = new Promise<never>((_, reject) =>
-            setTimeout(() => reject(new Error('Firestore stats timeout')), 2500)
-          );
-          const statsDocSnap = await Promise.race([getDoc(statsDocRef), timeoutPromise]);
-          if (statsDocSnap.exists()) {
-            const statsData = statsDocSnap.data();
-            setStats({
-              teachersCount: statsData.teachersCount || 12,
-              schoolsCount: statsData.schoolsCount || 8,
-              sessionsCount: statsData.sessionsCount || 24,
-              submissionsCount: statsData.submissionsCount || 156,
-              studentsCount: statsData.studentsCount || 142
-            });
-          } else {
-            const statsRes = await fetch('/api/public/stats');
-            if (statsRes.ok) {
-              const statsData = await statsRes.json();
-              setStats(statsData);
-            }
-          }
-        } catch (fErr) {
-          console.warn("Unable to fetch stats from Firestore, falling back to REST endpoint:", fErr);
           const statsRes = await fetch('/api/public/stats');
           if (statsRes.ok) {
             const statsData = await statsRes.json();
-            setStats(statsData);
+            const isVerifiedAvailable =
+              statsData?.available === true &&
+              statsData?.source !== 'unavailable' &&
+              typeof statsData?.teachersCount === 'number' &&
+              Number.isFinite(statsData.teachersCount) &&
+              typeof statsData?.schoolsCount === 'number' &&
+              Number.isFinite(statsData.schoolsCount) &&
+              typeof statsData?.sessionsCount === 'number' &&
+              Number.isFinite(statsData.sessionsCount) &&
+              typeof statsData?.submissionsCount === 'number' &&
+              Number.isFinite(statsData.submissionsCount) &&
+              typeof statsData?.studentsCount === 'number' &&
+              Number.isFinite(statsData.studentsCount);
+
+            if (isVerifiedAvailable) {
+              setStats({
+                available: true,
+                source: String(statsData.source || 'verified'),
+                teachersCount: statsData.teachersCount,
+                schoolsCount: statsData.schoolsCount,
+                sessionsCount: statsData.sessionsCount,
+                submissionsCount: statsData.submissionsCount,
+                studentsCount: statsData.studentsCount
+              });
+            } else {
+              setStats({
+                available: false,
+                source: 'unavailable',
+                teachersCount: null,
+                schoolsCount: null,
+                sessionsCount: null,
+                submissionsCount: null,
+                studentsCount: null
+              });
+            }
           }
+        } catch {
+          setStats({
+            available: false,
+            source: 'unavailable',
+            teachersCount: null,
+            schoolsCount: null,
+            sessionsCount: null,
+            submissionsCount: null,
+            studentsCount: null
+          });
         }
       } catch (err) {
         console.error('Error fetching landing page data:', err);
@@ -257,9 +295,32 @@ export default function LandingPage({ onNavigate, onShowToast }: LandingPageProp
     };
   }, [isLoading]);
 
-  // Animate stats counter
+  // Animate stats counter strictly when verified numeric statistics are available
   useEffect(() => {
     if (isLoading || !config || !statsSectionInView) return;
+    if (
+      !stats.available ||
+      stats.teachersCount === null ||
+      stats.schoolsCount === null ||
+      stats.sessionsCount === null ||
+      stats.submissionsCount === null ||
+      stats.studentsCount === null
+    ) {
+      setAnimatedStats({
+        teachers: null,
+        schools: null,
+        sessions: null,
+        submissions: null,
+        students: null
+      });
+      return;
+    }
+
+    const teachersTarget = stats.teachersCount;
+    const schoolsTarget = stats.schoolsCount;
+    const sessionsTarget = stats.sessionsCount;
+    const submissionsTarget = stats.submissionsCount;
+    const studentsTarget = stats.studentsCount;
 
     const duration = 1500; // ms
     const steps = 45;
@@ -269,20 +330,20 @@ export default function LandingPage({ onNavigate, onShowToast }: LandingPageProp
     const timer = setInterval(() => {
       step++;
       setAnimatedStats({
-        teachers: Math.round((stats.teachersCount / steps) * step),
-        schools: Math.round((stats.schoolsCount / steps) * step),
-        sessions: Math.round((stats.sessionsCount / steps) * step),
-        submissions: Math.round((stats.submissionsCount / steps) * step),
-        students: Math.round((stats.studentsCount / steps) * step)
+        teachers: Math.round((teachersTarget / steps) * step),
+        schools: Math.round((schoolsTarget / steps) * step),
+        sessions: Math.round((sessionsTarget / steps) * step),
+        submissions: Math.round((submissionsTarget / steps) * step),
+        students: Math.round((studentsTarget / steps) * step)
       });
 
       if (step >= steps) {
         setAnimatedStats({
-          teachers: stats.teachersCount,
-          schools: stats.schoolsCount,
-          sessions: stats.sessionsCount,
-          submissions: stats.submissionsCount,
-          students: stats.studentsCount
+          teachers: teachersTarget,
+          schools: schoolsTarget,
+          sessions: sessionsTarget,
+          submissions: submissionsTarget,
+          students: studentsTarget
         });
         clearInterval(timer);
       }
@@ -727,32 +788,37 @@ export default function LandingPage({ onNavigate, onShowToast }: LandingPageProp
             </div>
 
             {/* In-Card Dynamic Session Code Joining */}
-            <div className="bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-3.5 sm:p-4 rounded-2xl relative">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const cleanCode = normalizeSessionCodeInput(sessionCode);
+                if (!cleanCode) {
+                  onShowToast?.('فضلاً، يرجى كتابة رمز جلسة صالح للانضمام.');
+                  return;
+                }
+                onNavigate('form', cleanCode);
+              }}
+              className="bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-3.5 sm:p-4 rounded-2xl relative"
+            >
               <label className="block text-[11px] sm:text-xs font-black text-slate-600 dark:text-slate-400 mb-2">أدخل رمز الجلسة التشخيصية المرسل من أستاذك:</label>
               <div className="flex flex-col sm:flex-row gap-2">
                 <input 
                   type="text"
-                  maxLength={12}
+                  maxLength={180}
                   placeholder="مثال: PS-DE7M00"
                   value={sessionCode}
-                  onChange={(e) => setSessionCode(e.target.value.toUpperCase().trim())}
+                  onChange={(e) => setSessionCode(e.target.value)}
                   className="flex-1 min-h-[46px] bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-xl py-2.5 px-3 text-center font-mono font-extrabold text-base sm:text-sm text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500/20 shadow-inner"
                   dir="ltr"
                 />
                 <button
-                  onClick={() => {
-                    if (!sessionCode.trim()) {
-                      onShowToast?.('فضلاً، يرجى كتابة رمز جلسة صالح للانضمام.');
-                      return;
-                    }
-                    onNavigate('form', sessionCode);
-                  }}
+                  type="submit"
                   className="min-h-[46px] py-2.5 px-5 bg-[#0284C7] hover:bg-[#0369A1] text-white font-extrabold text-xs sm:text-sm rounded-xl transition cursor-pointer flex items-center justify-center gap-1 active:scale-95 shrink-0"
                 >
                   دخول الجلسة
                 </button>
               </div>
-            </div>
+            </form>
           </div>
 
           <div className="pt-4 mt-6 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-[11px] sm:text-xs">
@@ -1017,17 +1083,19 @@ export default function LandingPage({ onNavigate, onShowToast }: LandingPageProp
             </h3>
             <p className="text-[11px] sm:text-xs text-sky-200 font-extrabold uppercase tracking-widest flex items-center justify-center gap-1.5">
               <Activity className="w-3.5 h-3.5 text-emerald-400" />
-              مؤشرات إحصائية حية للمنصة
+              {stats.available
+                ? 'مؤشرات إحصائية حية وموثقة للمنصة'
+                : 'الإحصائيات السحابية المجمّعة غير متاحة حالياً لغياب مصدر موثوق'}
             </p>
           </div>
 
-          {/* Animated Statistics Counters */}
+          {/* Verified Statistics Counters (or explicit «غير متاح») */}
           <div className="grid grid-cols-2 md:grid-cols-5 gap-4 sm:gap-8 relative z-10 text-center">
             
             {/* Stat 1: Teachers */}
             <div className="space-y-2">
-              <div className="text-3xl sm:text-4xl lg:text-5xl font-black font-mono tabular-nums text-amber-400">
-                +{animatedStats.teachers}
+              <div className="text-xl sm:text-2xl lg:text-3xl font-black font-mono tabular-nums text-amber-400">
+                {stats.available && animatedStats.teachers !== null ? `+${animatedStats.teachers}` : 'غير متاح'}
               </div>
               <p className="text-[10px] sm:text-xs font-black text-slate-300">
                 {isEditing ? (
@@ -1045,8 +1113,8 @@ export default function LandingPage({ onNavigate, onShowToast }: LandingPageProp
 
             {/* Stat 2: Schools */}
             <div className="space-y-2">
-              <div className="text-3xl sm:text-4xl lg:text-5xl font-black font-mono tabular-nums text-sky-300">
-                +{animatedStats.schools}
+              <div className="text-xl sm:text-2xl lg:text-3xl font-black font-mono tabular-nums text-sky-300">
+                {stats.available && animatedStats.schools !== null ? `+${animatedStats.schools}` : 'غير متاح'}
               </div>
               <p className="text-[10px] sm:text-xs font-black text-slate-300">
                 {isEditing ? (
@@ -1064,8 +1132,8 @@ export default function LandingPage({ onNavigate, onShowToast }: LandingPageProp
 
             {/* Stat 3: Sessions */}
             <div className="space-y-2">
-              <div className="text-3xl sm:text-4xl lg:text-5xl font-black font-mono tabular-nums text-emerald-400">
-                +{animatedStats.sessions}
+              <div className="text-xl sm:text-2xl lg:text-3xl font-black font-mono tabular-nums text-emerald-400">
+                {stats.available && animatedStats.sessions !== null ? `+${animatedStats.sessions}` : 'غير متاح'}
               </div>
               <p className="text-[10px] sm:text-xs font-black text-slate-300">
                 {isEditing ? (
@@ -1083,8 +1151,8 @@ export default function LandingPage({ onNavigate, onShowToast }: LandingPageProp
 
             {/* Stat 4: Responses */}
             <div className="space-y-2">
-              <div className="text-3xl sm:text-4xl lg:text-5xl font-black font-mono tabular-nums text-cyan-300">
-                +{animatedStats.submissions}
+              <div className="text-xl sm:text-2xl lg:text-3xl font-black font-mono tabular-nums text-cyan-300">
+                {stats.available && animatedStats.submissions !== null ? `+${animatedStats.submissions}` : 'غير متاح'}
               </div>
               <p className="text-[10px] sm:text-xs font-black text-slate-300">
                 {isEditing ? (
@@ -1102,8 +1170,8 @@ export default function LandingPage({ onNavigate, onShowToast }: LandingPageProp
 
             {/* Stat 5: Students */}
             <div className="space-y-2 col-span-2 md:col-span-1">
-              <div className="text-3xl sm:text-4xl lg:text-5xl font-black font-mono tabular-nums text-indigo-300">
-                +{animatedStats.students}
+              <div className="text-xl sm:text-2xl lg:text-3xl font-black font-mono tabular-nums text-indigo-300">
+                {stats.available && animatedStats.students !== null ? `+${animatedStats.students}` : 'غير متاح'}
               </div>
               <p className="text-[10px] sm:text-xs font-black text-slate-300">
                 {isEditing ? (

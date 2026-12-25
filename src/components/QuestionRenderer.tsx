@@ -15,6 +15,10 @@ import {
   AlertCircle,
 } from 'lucide-react';
 import { FileAnswerPayload, FormQuestion } from '../types';
+import {
+  BlockedAttemptPayload,
+  buildAnswerFieldIntegrityProps,
+} from '../lib/answerIntegrity';
 
 export const DEFAULT_GRID_COLUMNS = ['ضعيف', 'متوسط', 'جيد', 'ممتاز'];
 
@@ -53,6 +57,7 @@ interface QuestionRendererProps {
   showPedagogicalMeta?: boolean;
   compactMobilePreview?: boolean;
   onProctorViolation?: (reason: string) => void;
+  onIntegrityEvent?: (attempt: BlockedAttemptPayload) => void;
 }
 
 export default function QuestionRenderer({
@@ -62,8 +67,17 @@ export default function QuestionRenderer({
   showPedagogicalMeta = false,
   compactMobilePreview = false,
   onProctorViolation,
+  onIntegrityEvent,
 }: QuestionRendererProps) {
   const [fileErrors, setFileErrors] = useState<Record<string, string>>({});
+
+  const emitBlockedAttempt = (attempt: BlockedAttemptPayload) => {
+    if (onIntegrityEvent) {
+      onIntegrityEvent(attempt);
+    } else if (onProctorViolation) {
+      onProctorViolation('محاولة لصق النصوص');
+    }
+  };
 
   const handleFilePick = (q: FormQuestion, file: File | undefined) => {
     if (!file) return;
@@ -161,14 +175,8 @@ export default function QuestionRenderer({
                 type="text"
                 value={typeof value === 'string' ? value : ''}
                 onChange={(e) => onChange(q.id, e.target.value)}
-                onPaste={
-                  onProctorViolation
-                    ? (e) => {
-                        e.preventDefault();
-                        onProctorViolation('محاولة لصق النصوص');
-                      }
-                    : undefined
-                }
+                {...buildAnswerFieldIntegrityProps(q.id, emitBlockedAttempt)}
+                onPaste={(e) => buildAnswerFieldIntegrityProps(q.id, emitBlockedAttempt).onPaste(e)}
                 placeholder="اكتب إجابتك القصيرة هنا..."
                 className="w-full bg-slate-50 border border-slate-200 rounded-xl py-3 px-4 min-h-[46px] text-slate-800 text-base sm:text-sm focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition"
               />
@@ -181,22 +189,8 @@ export default function QuestionRenderer({
                   rows={3}
                   value={typeof value === 'string' ? value : ''}
                   onChange={(e) => onChange(q.id, e.target.value)}
-                  onPaste={
-                    onProctorViolation
-                      ? (e) => {
-                          e.preventDefault();
-                          onProctorViolation('محاولة لصق النصوص');
-                        }
-                      : undefined
-                  }
-                  onDrop={
-                    onProctorViolation
-                      ? (e) => {
-                          e.preventDefault();
-                          onProctorViolation('محاولة لصق النصوص');
-                        }
-                      : undefined
-                  }
+                  {...buildAnswerFieldIntegrityProps(q.id, emitBlockedAttempt)}
+                  onPaste={(e) => buildAnswerFieldIntegrityProps(q.id, emitBlockedAttempt).onPaste(e)}
                   placeholder="عبّر بحرية مع تقديم أمثلة أو حجج منطقية..."
                   className="w-full bg-slate-50 border border-slate-200 rounded-xl py-3 px-4 text-slate-800 text-base sm:text-sm focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition"
                 />

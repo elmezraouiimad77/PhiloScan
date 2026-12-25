@@ -8,6 +8,7 @@ import { motion, AnimatePresence } from 'motion/react';
 import {
   Activity,
   AlertCircle,
+  AlertTriangle,
   ArrowDown,
   ArrowRight,
   ArrowUp,
@@ -43,23 +44,36 @@ import {
   Upload,
   Wand2,
 } from 'lucide-react';
+import { auth, getTeacherRequestHeaders } from '../lib/firebase';
 import {
-  deleteDoc,
-  doc,
-  getDoc,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-} from 'firebase/firestore';
-import { db, auth, getTeacherRequestHeaders } from '../lib/firebase';
-import { fetchFormsFromFirestore, syncSessionToFirestore } from '../lib/firestoreSync';
+  createSessionInFirestore,
+  deleteFormInFirestore,
+  fetchFormsFromFirestore,
+  sanitizeQuestionsForFirestore,
+  saveFormToFirestore,
+} from '../lib/firestoreSync';
 import {
   clearFormDraftLocal,
+  deleteLocalForm,
+  enqueuePendingFormSync,
+  enqueuePendingSessionSync,
   FormBuilderDraft,
   getFormDraftLocal,
+  getLocalForms,
+  getLocalSessions,
+  getPendingFormSyncs,
+  removePendingFormSync,
   saveFormDraftLocal,
+  saveLocalForm,
+  saveLocalForms,
+  saveLocalSession,
 } from '../lib/localStore';
 import {
+  getActiveSessionsForForm,
+  resolveSessionFormBinding,
+} from '../lib/sessionBinding';
+import {
+  DiagnosticSession,
   FormDocument,
   FormQuestion,
   PhilosophicalDimension,
@@ -84,6 +98,7 @@ interface FormBankProps {
     school?: string;
     province?: string;
   };
+  sessions?: DiagnosticSession[];
   onSessionCreated?: (newSess: any) => void;
 }
 
@@ -685,8 +700,9 @@ export const OFFICIAL_TEMPLATES: FormDocument[] = [
   },
 ];
 
-export default function FormBank({ teacherSession, onSessionCreated }: FormBankProps) {
+export default function FormBank({ teacherSession, sessions: externalSessions, onSessionCreated }: FormBankProps) {
   const [forms, setForms] = useState<FormDocument[]>([]);
+  const [localSessionsFallback, setLocalSessionsFallback] = useState<DiagnosticSession[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [activeFilter, setActiveFilter] = useState<'all' | 'saved' | 'published' | 'ready'>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -700,6 +716,27 @@ export default function FormBank({ teacherSession, onSessionCreated }: FormBankP
   const [builderMode, setBuilderMode] = useState<'edit' | 'simulate'>('edit');
   const [creatorTab, setCreatorTab] = useState<'visual' | 'ai' | 'code'>('visual');
   const [editFormId, setEditFormId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (Array.isArray(externalSessions) || !teacherSession?.email) return;
+    let cancelled = false;
+    getLocalSessions(teacherSession.email)
+      .then((cached) => {
+        if (!cancelled && Array.isArray(cached)) {
+          setLocalSessionsFallback(cached);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [externalSessions, teacherSession?.email, editFormId, isCreating]);
+
+  const knownSessions = Array.isArray(externalSessions) ? externalSessions : localSessionsFallback;
+  const activeLinkedSessions = useMemo(
+    () => (editFormId ? getActiveSessionsForForm(knownSessions, editFormId) : []),
+    [editFormId, knownSessions]
+  );
   const [formTitle, setFormTitle] = useState<string>('');
   const [formDesc, setFormDesc] = useState<string>('');
   const [formStatus, setFormStatus] = useState<'saved' | 'published' | 'ready'>('saved');
@@ -1080,46 +1117,93 @@ export default function FormBank({ teacherSession, onSessionCreated }: FormBankP
     });
   }, [rawCodeText, codeType]);
 
-  // Fetch forms (Backend + Firestore + Official Templates)
+  // Fetch forms (Firestore-First + IndexedDB local cache + Pending queue + Official Templates)
   const fetchForms = async () => {
     setLoading(true);
     try {
       const mergedMap = new Map<string, FormDocument>();
 
-      try {
-        const headers = await getTeacherRequestHeaders();
-        const res = await fetch(`/api/forms?email=${encodeURIComponent(teacherSession.email)}`, {
-          headers,
-        });
-        if (res.ok) {
-          const data = await res.json();
-          if (Array.isArray(data.forms)) {
-            data.forms.forEach((f: FormDocument) => {
-              if (f?.formId) mergedMap.set(f.formId, f);
-            });
+      // 1. Load local IndexedDB forms & pending queue first
+      const [localForms, initialPending] = await Promise.all([
+        getLocalForms(teacherSession.email).catch(() => [] as FormDocument[]),
+        getPendingFormSyncs().catch(() => []),
+      ]);
+
+      localForms.forEach((f) => {
+        if (f?.formId) mergedMap.set(f.formId, f);
+      });
+
+      // 2. Flush pending form operations to Firestore if signed in
+      if (auth.currentUser && initialPending.length > 0) {
+        for (const item of initialPending) {
+          if (item.action === 'delete') {
+            const delRes = await deleteFormInFirestore(item.formId);
+            if (delRes.ok) {
+              await removePendingFormSync(item.formId);
+              await deleteLocalForm(item.formId);
+              mergedMap.delete(item.formId);
+            }
+          } else if (item.action === 'upsert' && item.payload) {
+            const upRes = await saveFormToFirestore(item.payload);
+            if (upRes.ok) {
+              await removePendingFormSync(item.formId);
+              await saveLocalForm(upRes.form);
+              mergedMap.set(upRes.form.formId, upRes.form);
+            } else {
+              await enqueuePendingFormSync({
+                ...item,
+                attempts: (item.attempts || 0) + 1,
+                lastError: upRes.error,
+              });
+            }
           }
         }
-      } catch (apiErr) {
-        console.warn('Backend /api/forms fetch issue:', apiErr);
       }
 
+      const remainingPending = await getPendingFormSyncs().catch(() => []);
+      const pendingById = new Map(remainingPending.map((p) => [p.formId, p] as const));
+
+      // 3. Fetch authoritative Firestore forms (templates + teacher custom forms)
       if (auth.currentUser) {
         try {
           const timeoutPromise = new Promise<never>((_, reject) =>
-            setTimeout(() => reject(new Error('Firestore read timeout')), 3000)
+            setTimeout(() => reject(new Error('Firestore read timeout')), 5000)
           );
           const fsForms = await Promise.race([
             fetchFormsFromFirestore(teacherSession.email),
             timeoutPromise,
           ]);
+          const syncedToCache: FormDocument[] = [];
           fsForms.forEach((fData: FormDocument) => {
-            if (fData?.formId) mergedMap.set(fData.formId, fData);
+            if (!fData?.formId) return;
+            const pendingEntry = pendingById.get(fData.formId);
+            if (pendingEntry) return; // keep newer local pending action until flushed
+            const normalized: FormDocument = {
+              ...fData,
+              syncState: 'synced',
+              cloudSyncedAt: fData.cloudSyncedAt || fData.updatedAt || new Date().toISOString(),
+            };
+            mergedMap.set(fData.formId, normalized);
+            syncedToCache.push(normalized);
           });
+          if (syncedToCache.length > 0) {
+            await saveLocalForms(syncedToCache);
+          }
         } catch (fsErr) {
           console.warn('Firestore Read skipped/fallback:', fsErr);
         }
       }
 
+      // 4. Overlay any remaining pending items accurately as cloud_pending or deleted
+      remainingPending.forEach((p) => {
+        if (p.action === 'delete') {
+          mergedMap.delete(p.formId);
+        } else if (p.action === 'upsert' && p.payload) {
+          mergedMap.set(p.formId, { ...p.payload, syncState: 'cloud_pending' });
+        }
+      });
+
+      // 5. Ensure official built-in templates are always available
       OFFICIAL_TEMPLATES.forEach((official) => {
         if (!mergedMap.has(official.formId)) {
           mergedMap.set(official.formId, official);
@@ -1129,7 +1213,8 @@ export default function FormBank({ teacherSession, onSessionCreated }: FormBankP
       setForms(Array.from(mergedMap.values()));
     } catch (err) {
       console.error('Forms Load Error:', err);
-      setForms(OFFICIAL_TEMPLATES);
+      const cached = await getLocalForms(teacherSession.email).catch(() => []);
+      setForms(cached.length > 0 ? cached : OFFICIAL_TEMPLATES);
     } finally {
       setLoading(false);
     }
@@ -1194,7 +1279,7 @@ export default function FormBank({ teacherSession, onSessionCreated }: FormBankP
     triggerToast('تم حذف المسودة المؤقتة.', 'success');
   };
 
-  // Save Custom Questionnaire to Backend + Firestore + Clear Auto-Draft
+  // Save Custom Questionnaire to Firestore-First + IndexedDB local cache + Clear Auto-Draft
   const handleSaveForm = async () => {
     if (!formTitle.trim()) {
       triggerToast('يرجى تحديد عنوان ملائم للاستمارة قبل الحفظ.', 'error');
@@ -1205,8 +1290,12 @@ export default function FormBank({ teacherSession, onSessionCreated }: FormBankP
       return;
     }
 
-    const normalizedQuestions = questions.map((q, idx) => normalizeQuestion(q, idx));
+    const normalizedQuestions = sanitizeQuestionsForFirestore(
+      questions.map((q, idx) => normalizeQuestion(q, idx)),
+      100
+    );
     const fid = editFormId || `form-${Date.now()}`;
+    const nowIso = new Date().toISOString();
     const formPayload: FormDocument = {
       formId: fid,
       title: formTitle.trim(),
@@ -1214,12 +1303,12 @@ export default function FormBank({ teacherSession, onSessionCreated }: FormBankP
       questions: normalizedQuestions,
       status: formStatus,
       isTemplate: false,
-      teacherId: teacherSession.teacherId,
+      teacherId: auth.currentUser?.uid || teacherSession.teacherId,
       teacherEmail: (auth.currentUser?.email || teacherSession.email || '').toLowerCase().trim(),
       createdAt: editFormId
-        ? forms.find((f) => f.formId === fid)?.createdAt || new Date().toISOString()
-        : new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
+        ? forms.find((f) => f.formId === fid)?.createdAt || nowIso
+        : nowIso,
+      updatedAt: nowIso,
       level: metaLevel,
       stream: metaStream,
       classNumber: metaClassNumber,
@@ -1228,74 +1317,69 @@ export default function FormBank({ teacherSession, onSessionCreated }: FormBankP
     };
 
     try {
-      const formHeaders = await getTeacherRequestHeaders(undefined, {
-        'Content-Type': 'application/json',
-      });
-      const apiRes = await fetch('/api/forms', {
-        method: 'POST',
-        headers: formHeaders,
-        body: JSON.stringify(formPayload),
-      });
+      const saveResult = await saveFormToFirestore(formPayload);
 
-      if (auth.currentUser) {
-        try {
-          const formDocRef = doc(db, 'forms', fid);
-          const existingDoc = await Promise.race([
-            getDoc(formDocRef),
-            new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Firestore read timeout')), 2500)),
-          ]);
-          if (existingDoc.exists()) {
-            await Promise.race([
-              updateDoc(formDocRef, {
-                title: formPayload.title,
-                description: formPayload.description,
-                questions: formPayload.questions,
-                status: formPayload.status,
-                level: formPayload.level,
-                stream: formPayload.stream,
-                classNumber: formPayload.classNumber,
-                lessonTopic: formPayload.lessonTopic,
-                pedagogicalGoal: formPayload.pedagogicalGoal,
-                updatedAt: serverTimestamp(),
-              }),
-              new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Firestore save timeout')), 3000)),
-            ]);
-          } else {
-            await Promise.race([
-              setDoc(formDocRef, {
-                ...formPayload,
-                teacherId: auth.currentUser.uid,
-                isTemplate: false,
-                createdAt: serverTimestamp(),
-                updatedAt: serverTimestamp(),
-              }),
-              new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Firestore save timeout')), 3000)),
-            ]);
-          }
-        } catch (fsErr) {
-          console.warn('Firestore form sync skipped (saved on server):', fsErr);
-        }
+      if (saveResult.ok) {
+        await Promise.all([
+          saveLocalForm(saveResult.form),
+          removePendingFormSync(saveResult.form.formId),
+          clearFormDraftLocal(teacherSession.email),
+        ]);
+        setSavedDraftPrompt(null);
+        triggerToast(
+          editFormId ? 'تم تحديث الاستمارة في سحابة Firestore بنجاح!' : 'تم حفظ الاستمارة الجديدة في سحابة Firestore بنجاح!',
+          'success'
+        );
+      } else {
+        const pendingForm: FormDocument = {
+          ...saveResult.form,
+          syncState: 'cloud_pending',
+          localUpdatedAt: nowIso,
+        };
+        await Promise.all([
+          saveLocalForm(pendingForm),
+          enqueuePendingFormSync({
+            formId: pendingForm.formId,
+            action: 'upsert',
+            teacherEmail: teacherSession.email,
+            payload: pendingForm,
+            queuedAt: nowIso,
+            attempts: 1,
+            lastError: saveResult.error,
+          }),
+          clearFormDraftLocal(teacherSession.email),
+        ]);
+        setSavedDraftPrompt(null);
+        triggerToast(
+          'تم حفظ الاستمارة محلياً بحالة انتظار المزامنة (cloud_pending) لتعذر الاتصال الآني بـ Firestore.',
+          'error'
+        );
       }
-
-      if (!apiRes.ok && !auth.currentUser) {
-        throw new Error('تعذر حفظ الاستمارة على الخادم.');
-      }
-
-      await clearFormDraftLocal(teacherSession.email);
-      setSavedDraftPrompt(null);
-      triggerToast(
-        editFormId ? 'تم تحديث الاستمارة بنجاح!' : 'تم حفظ الاستمارة الجديدة في بنكك الشخصي بنجاح!',
-        'success'
-      );
 
       resetFormState();
       await fetchForms();
-    } catch (err) {
+    } catch (err: any) {
       console.error('Error saving form:', err);
-      const localForms = [...forms.filter((f) => f.formId !== fid), formPayload];
-      setForms(localForms);
+      const pendingForm: FormDocument = {
+        ...formPayload,
+        syncState: 'cloud_pending',
+        localUpdatedAt: nowIso,
+      };
+      await Promise.all([
+        saveLocalForm(pendingForm),
+        enqueuePendingFormSync({
+          formId: pendingForm.formId,
+          action: 'upsert',
+          teacherEmail: teacherSession.email,
+          payload: pendingForm,
+          queuedAt: nowIso,
+          attempts: 1,
+          lastError: err?.message || 'Firestore save failed',
+        }),
+      ]);
+      setForms([...forms.filter((f) => f.formId !== fid), pendingForm]);
       resetFormState();
-      triggerToast('تم حفظ الاستمارة في العرض الحالي وتعذر الاتصال بالخادم.', 'error');
+      triggerToast('تم حفظ الاستمارة محلياً بحالة انتظار المزامنة (cloud_pending).', 'error');
     }
   };
 
@@ -1308,25 +1392,39 @@ export default function FormBank({ teacherSession, onSessionCreated }: FormBankP
     if (!confirmDeleteFormId) return;
     const fid = confirmDeleteFormId;
     setConfirmDeleteFormId(null);
+    const nowIso = new Date().toISOString();
     try {
-      const delHeaders = await getTeacherRequestHeaders();
-      await fetch(`/api/forms/${encodeURIComponent(fid)}`, {
-        method: 'DELETE',
-        headers: delHeaders,
-      });
-      if (auth.currentUser) {
-        try {
-          await deleteDoc(doc(db, 'forms', fid));
-        } catch (fsErr) {
-          console.warn('Firestore delete skipped:', fsErr);
-        }
+      const delRes = await deleteFormInFirestore(fid);
+      await deleteLocalForm(fid);
+
+      if (delRes.ok) {
+        await removePendingFormSync(fid);
+        triggerToast('تمت إزالة الاستمارة بنجاح من سحابة Firestore والبنك.', 'success');
+      } else {
+        await enqueuePendingFormSync({
+          formId: fid,
+          action: 'delete',
+          teacherEmail: teacherSession.email,
+          queuedAt: nowIso,
+          attempts: 1,
+          lastError: delRes.error,
+        });
+        triggerToast('تمت إزالة الاستمارة محلياً وجدولة الحذف السحابي (cloud_pending).', 'error');
       }
-      triggerToast('تمت إزالة الاستمارة بنجاح من البنك.', 'success');
       await fetchForms();
-    } catch (err) {
+    } catch (err: any) {
       console.error('Delete error:', err);
+      await deleteLocalForm(fid);
+      await enqueuePendingFormSync({
+        formId: fid,
+        action: 'delete',
+        teacherEmail: teacherSession.email,
+        queuedAt: nowIso,
+        attempts: 1,
+        lastError: err?.message || 'Delete failed',
+      });
       setForms(forms.filter((f) => f.formId !== fid));
-      triggerToast('تمت الإزالة من العرض الحالي.', 'success');
+      triggerToast('تعذر الحذف السحابي؛ تمت إزالتها محلياً بانتظار المزامنة.', 'error');
     }
   };
 
@@ -1960,7 +2058,22 @@ export default function FormBank({ teacherSession, onSessionCreated }: FormBankP
 
     setTransferLoading(true);
     try {
-      const payload = {
+      const binding = resolveSessionFormBinding({
+        formId: transferForm.formId,
+        formTitle: transferForm.title,
+        availableForms: forms,
+        directQuestions: transferForm.questions,
+        supervisedMode: transferSessionForm.supervisedMode,
+        sanitizeQuestions: sanitizeQuestionsForFirestore,
+      });
+      if (!binding.ok) {
+        triggerToast(binding.error, 'error');
+        setTransferLoading(false);
+        return;
+      }
+
+      const sanitizedQuestions = binding.questions;
+      const res = await createSessionInFirestore({
         institution: transferSessionForm.institution.trim(),
         province: transferSessionForm.province.trim(),
         level: transferSessionForm.level,
@@ -1968,34 +2081,117 @@ export default function FormBank({ teacherSession, onSessionCreated }: FormBankP
         classNumber: transferSessionForm.classNumber.trim(),
         title: transferSessionForm.title.trim(),
         teacherEmail: teacherSession.email,
-        teacherId: teacherSession.teacherId,
-        formId: transferForm.formId,
-        formTitle: transferForm.title,
-        questions: transferForm.questions,
-        supervisedMode: transferSessionForm.supervisedMode,
-      };
+        teacherId: auth.currentUser?.uid || teacherSession.teacherId,
+        formId: binding.formId,
+        formTitle: binding.formTitle,
+        questions: sanitizedQuestions,
+        supervisedMode: binding.supervisedMode,
+      });
 
-      const sessHeaders = await getTeacherRequestHeaders(undefined, {
+      const mirrorHeaders = await getTeacherRequestHeaders((teacherSession as any)?.token, {
         'Content-Type': 'application/json',
-      });
-      const res = await fetch('/api/sessions', {
-        method: 'POST',
-        headers: sessHeaders,
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json();
-      if (!res.ok || !data.session) {
-        throw new Error(data.error || 'فشلت عملية إطلاق الجلسة.');
+      }).catch(() => ({} as Record<string, string>));
+
+      let finalSession = res.session;
+
+      if (res.ok) {
+        if (mirrorHeaders['Authorization']) {
+          try {
+            await fetch('/api/sessions', {
+              method: 'POST',
+              headers: mirrorHeaders,
+              body: JSON.stringify({
+                sessionId: res.session.sessionId,
+                ownerRef: res.session.ownerRef,
+                institution: res.session.institution,
+                province: res.session.province,
+                level: res.session.level,
+                stream: res.session.stream,
+                classNumber: res.session.classNumber,
+                title: res.session.title,
+                formId: res.session.formId,
+                formTitle: res.session.formTitle,
+                questions: sanitizedQuestions,
+                supervisedMode: res.session.supervisedMode,
+                isFrozen: false,
+                isActive: true,
+                createdAt: res.session.createdAt,
+              }),
+            });
+          } catch {
+            // Non-blocking mirror failure; Firestore creation already succeeded
+          }
+        }
+        await saveLocalSession(res.session);
+        setLaunchedSession(res.session);
+        triggerToast('تم إطلاق الجلسة الفورية في Firestore وتوليد رمز الدخول والرابط المباشر.', 'success');
+      } else {
+        let serverFallbackSession: any = null;
+        if (mirrorHeaders['Authorization']) {
+          try {
+            const serverResp = await fetch('/api/sessions', {
+              method: 'POST',
+              headers: mirrorHeaders,
+              body: JSON.stringify({
+                sessionId: res.session.sessionId,
+                ownerRef: '',
+                institution: transferSessionForm.institution.trim(),
+                province: transferSessionForm.province.trim(),
+                level: transferSessionForm.level,
+                stream: transferSessionForm.stream,
+                classNumber: transferSessionForm.classNumber.trim(),
+                title: transferSessionForm.title.trim(),
+                formId: binding.formId,
+                formTitle: binding.formTitle,
+                questions: sanitizedQuestions,
+                supervisedMode: binding.supervisedMode,
+                isFrozen: false,
+                isActive: true,
+              }),
+            });
+            const serverJson = await serverResp.json().catch(() => ({}));
+            if (serverResp.ok && serverJson?.session) {
+              serverFallbackSession = {
+                ...serverJson.session,
+                syncState: 'synced',
+              };
+            }
+          } catch {
+            // Fall through to cloud_pending
+          }
+        }
+
+        if (serverFallbackSession) {
+          finalSession = serverFallbackSession;
+          await saveLocalSession(serverFallbackSession);
+          setLaunchedSession(serverFallbackSession);
+          triggerToast('تم إطلاق الجلسة الفورية عبر الخادم وتوليد رمز الدخول والرابط المباشر.', 'success');
+        } else {
+          const pendingSess = { ...res.session, syncState: 'cloud_pending' as const };
+          finalSession = pendingSess;
+          await saveLocalSession(pendingSess);
+          await enqueuePendingSessionSync({
+            sessionId: pendingSess.sessionId,
+            action: 'create',
+            teacherEmail: teacherSession.email,
+            payload: pendingSess,
+            queuedAt: new Date().toISOString(),
+            attempts: 1,
+            lastError: res.error,
+          });
+          setLaunchedSession(pendingSess);
+          triggerToast(
+            'تعذر تثبيت الجلسة سحابياً أو على الخادم؛ تم حفظها محلياً بحالة انتظار المزامنة (cloud_pending).',
+            'error'
+          );
+        }
       }
 
-      setLaunchedSession(data.session);
-      syncSessionToFirestore(data.session).catch(() => {});
-      triggerToast('تم إطلاق الجلسة الفورية وتوليد رمز الدخول والرابط المباشر.', 'success');
       if (onSessionCreated) {
-        onSessionCreated(data.session);
+        onSessionCreated(finalSession);
       }
     } catch (err: any) {
-      triggerToast(err.message || 'حدث خطأ أثناء الاتصال بالخادم.', 'error');
+      triggerToast(err.message || 'حدث خطأ أثناء إنشاء الجلسة.', 'error');
     } finally {
       setTransferLoading(false);
     }
@@ -2223,6 +2419,32 @@ export default function FormBank({ teacherSession, onSessionCreated }: FormBankP
                   <BookOpen className="w-5 h-5 text-indigo-600" />
                   <span>{editFormId ? 'تعديل استمارة تشخيصية' : 'تصميم استمارة تشخيصية جديدة'}</span>
                 </h3>
+                {editFormId && activeLinkedSessions.length > 0 && (
+                  <div
+                    role="alert"
+                    className="mt-2.5 flex items-start gap-2.5 rounded-2xl border border-amber-200 bg-amber-50/90 px-3.5 py-2.5 text-right text-xs text-amber-900"
+                  >
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" aria-hidden="true" />
+                    <div className="space-y-0.5 leading-relaxed">
+                      <p className="font-extrabold">
+                        تنبيه: هذه الاستمارة مرتبطة حالياً بـ{' '}
+                        <span className="font-mono tabular-nums">{activeLinkedSessions.length}</span>{' '}
+                        {activeLinkedSessions.length === 1 ? 'جلسة نشطة' : 'جلسات نشطة'} (
+                        <span className="font-mono tabular-nums">
+                          {activeLinkedSessions
+                            .slice(0, 4)
+                            .map((s) => s.sessionId)
+                            .join('، ')}
+                          {activeLinkedSessions.length > 4 ? '…' : ''}
+                        </span>
+                        ).
+                      </p>
+                      <p className="text-amber-800 font-medium">
+                        حفظ التعديلات سيُطبّق على الجلسات الجديدة فقط، بينما تحتفظ الجلسات النشطة بنسختها المثبّتة من الأسئلة حفاظاً على سلامة استجابات التلاميذ.
+                      </p>
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
@@ -3592,21 +3814,28 @@ export default function FormBank({ teacherSession, onSessionCreated }: FormBankP
                             </td>
 
                             <td className="px-4 py-4 whitespace-nowrap text-right">
-                              <span
-                                className={`inline-flex py-0.5 px-2.5 rounded-md font-extrabold text-[10px] border ${
-                                  form.status === 'published'
-                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span
+                                  className={`inline-flex py-0.5 px-2.5 rounded-md font-extrabold text-[10px] border ${
+                                    form.status === 'published'
+                                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                      : form.status === 'ready'
+                                      ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                                      : 'bg-slate-100 text-slate-600 border-slate-200'
+                                  }`}
+                                >
+                                  {form.status === 'published'
+                                    ? 'منشورة'
                                     : form.status === 'ready'
-                                    ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
-                                    : 'bg-slate-100 text-slate-600 border-slate-200'
-                                }`}
-                              >
-                                {form.status === 'published'
-                                  ? 'منشورة'
-                                  : form.status === 'ready'
-                                  ? 'قالب معتمد'
-                                  : 'مسودة'}
-                              </span>
+                                    ? 'قالب معتمد'
+                                    : 'مسودة'}
+                                </span>
+                                {!isSystem && form.syncState === 'cloud_pending' && (
+                                  <span className="inline-flex py-0.5 px-2 rounded-md font-extrabold text-[10px] bg-amber-50 text-amber-800 border border-amber-200">
+                                    بانتظار المزامنة
+                                  </span>
+                                )}
+                              </div>
                             </td>
 
                             <td className="px-5 py-4 whitespace-nowrap">
@@ -3714,21 +3943,28 @@ export default function FormBank({ teacherSession, onSessionCreated }: FormBankP
                     >
                       <div className="space-y-2.5 mb-4">
                         <div className="flex items-center justify-between text-[11px] font-bold">
-                          <span
-                            className={`px-2 py-0.5 rounded-md border ${
-                              form.status === 'published'
-                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className={`px-2 py-0.5 rounded-md border ${
+                                form.status === 'published'
+                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                  : form.status === 'ready'
+                                  ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                                  : 'bg-slate-100 text-slate-600 border-slate-200'
+                              }`}
+                            >
+                              {form.status === 'published'
+                                ? 'منشورة'
                                 : form.status === 'ready'
-                                ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
-                                : 'bg-slate-100 text-slate-600 border-slate-200'
-                            }`}
-                          >
-                            {form.status === 'published'
-                              ? 'منشورة'
-                              : form.status === 'ready'
-                              ? 'قالب معتمد'
-                              : 'مسودة'}
-                          </span>
+                                ? 'قالب معتمد'
+                                : 'مسودة'}
+                            </span>
+                            {!isSystem && form.syncState === 'cloud_pending' && (
+                              <span className="px-2 py-0.5 rounded-md border bg-amber-50 text-amber-800 border-amber-200 text-[10px]">
+                                بانتظار المزامنة
+                              </span>
+                            )}
+                          </div>
                           <span className="text-slate-500 font-mono tabular-nums">
                             {formLevel} · {form.questions.length} بنود
                           </span>
@@ -4038,10 +4274,17 @@ export default function FormBank({ teacherSession, onSessionCreated }: FormBankP
                 <div className="space-y-5">
                   <div className="border-b border-slate-100 pb-4 flex justify-between items-center gap-4">
                     <div className="space-y-1">
-                      <span className="text-emerald-700 text-[11px] font-black flex items-center gap-1.5">
-                        <CheckCircle className="w-4 h-4 text-emerald-600" />
-                        <span>تم إطلاق الجلسة بنجاح</span>
-                      </span>
+                      {launchedSession.syncState === 'cloud_pending' ? (
+                        <span className="text-amber-700 text-[11px] font-black flex items-center gap-1.5">
+                          <AlertCircle className="w-4 h-4 text-amber-600" />
+                          <span>تم حفظ الجلسة محلياً فقط (بانتظار المزامنة السحابية)</span>
+                        </span>
+                      ) : (
+                        <span className="text-emerald-700 text-[11px] font-black flex items-center gap-1.5">
+                          <CheckCircle className="w-4 h-4 text-emerald-600" />
+                          <span>تم إطلاق الجلسة بنجاح</span>
+                        </span>
+                      )}
                       <h3 className="text-lg font-black text-slate-900">
                         {launchedSession.title}
                       </h3>
@@ -4057,6 +4300,12 @@ export default function FormBank({ teacherSession, onSessionCreated }: FormBankP
                       إغلاق ×
                     </button>
                   </div>
+
+                  {launchedSession.syncState === 'cloud_pending' && (
+                    <div className="bg-amber-50 border border-amber-200 rounded-2xl p-3.5 text-xs text-amber-800 font-bold leading-relaxed">
+                      تعذر نشر هذه الجلسة سحابياً حالياً. لن يعمل الرمز عند التلاميذ حتى تتم مزامنة الجلسة عند توفر الاتصال وصلاحية الحساب.
+                    </div>
+                  )}
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-5 items-center">
                     {/* QR Code Box */}

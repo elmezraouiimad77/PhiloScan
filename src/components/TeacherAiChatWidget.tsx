@@ -1,8 +1,9 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { MessageSquare, Send, X, Sparkles, AlertCircle, RefreshCw, GraduationCap, MinusCircle, CornerDownLeft } from 'lucide-react';
+import { Send, X, Sparkles, AlertCircle, RefreshCw, GraduationCap, MinusCircle, Globe, ExternalLink } from 'lucide-react';
 import { StudentSubmission } from '../types';
 import PhiloScanLogo from './PhiloScanLogo';
 import { getTeacherRequestHeaders } from '../lib/firebase';
+import type { GroundedSource, StandardChatModelId } from '../lib/aiLabHelpers';
 
 interface TeacherAiChatWidgetProps {
   submissions: StudentSubmission[];
@@ -15,6 +16,7 @@ interface Message {
   sender: 'user' | 'assistant';
   text: string;
   timestamp: Date;
+  sources?: GroundedSource[];
 }
 
 export const TeacherAiChatWidget: React.FC<TeacherAiChatWidgetProps> = ({
@@ -27,6 +29,8 @@ export const TeacherAiChatWidget: React.FC<TeacherAiChatWidgetProps> = ({
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [selectedModel, setSelectedModel] = useState<StandardChatModelId>('gemini-helium');
+  const [useWebSearch, setUseWebSearch] = useState(false);
   
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
@@ -137,7 +141,9 @@ export const TeacherAiChatWidget: React.FC<TeacherAiChatWidgetProps> = ({
         headers,
         body: JSON.stringify({
           messages: activeMessages,
-          sessionInfo: sessionInfo
+          sessionInfo: sessionInfo,
+          model: selectedModel,
+          useWebSearch: selectedModel === 'gemini-helium' ? useWebSearch : false,
         })
       });
 
@@ -153,7 +159,8 @@ export const TeacherAiChatWidget: React.FC<TeacherAiChatWidgetProps> = ({
           id: Math.random().toString(),
           sender: 'assistant',
           text: data.response,
-          timestamp: new Date()
+          timestamp: new Date(),
+          sources: Array.isArray(data.sources) ? data.sources : [],
         }
       ]);
     } catch (err: any) {
@@ -275,16 +282,49 @@ export const TeacherAiChatWidget: React.FC<TeacherAiChatWidgetProps> = ({
             </div>
           </div>
 
-          {/* Current Connected Session Banner */}
-          <div className="bg-slate-950/70 border-b border-indigo-950/50 px-4 py-2 text-xs flex items-center justify-between text-indigo-200">
-            <span className="flex items-center gap-1.5 overflow-hidden text-ellipsis whitespace-nowrap">
-              <Sparkles className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-              <strong className="text-slate-300 select-none">متصل بالقسم الحالي:</strong>
-              <span className="text-slate-400 font-bold overflow-hidden text-ellipsis whitespace-nowrap">{sessionInfo.title}</span>
-            </span>
-            <span className="font-mono bg-slate-800 px-1.5 py-0.5 rounded text-amber-400 text-[10px] shrink-0">
-              {sessionInfo.totalStudents} تشخيصات
-            </span>
+          {/* Current Connected Session Banner & Standard Mode Controls */}
+          <div className="bg-slate-950/70 border-b border-indigo-950/50 px-3.5 py-2 space-y-2 text-xs text-indigo-200">
+            <div className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 overflow-hidden text-ellipsis whitespace-nowrap">
+                <Sparkles className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <strong className="text-slate-300 select-none">متصل بالقسم:</strong>
+                <span className="text-slate-400 font-bold overflow-hidden text-ellipsis whitespace-nowrap">{sessionInfo.title}</span>
+              </span>
+              <span className="font-mono tabular-nums bg-slate-800 px-1.5 py-0.5 rounded text-amber-400 text-[10px] shrink-0">
+                {sessionInfo.totalStudents} تشخيصات
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <select
+                aria-label="اختيار وضع المساعد القياسي"
+                value={selectedModel}
+                onChange={(e) => {
+                  const next = e.target.value as StandardChatModelId;
+                  setSelectedModel(next);
+                  if (next !== 'gemini-helium') setUseWebSearch(false);
+                }}
+                className="min-h-[34px] px-2.5 py-1 bg-slate-900 border border-slate-700 rounded-lg text-[11px] font-bold text-slate-200 focus:outline-none focus:border-indigo-500"
+              >
+                <option value="gemini-helium">متوازن وعميق (Helium)</option>
+                <option value="gemini-3.5-flash-lite">سريع وخفيف (Flash Lite)</option>
+              </select>
+              <button
+                type="button"
+                onClick={() => {
+                  if (selectedModel !== 'gemini-helium') setSelectedModel('gemini-helium');
+                  setUseWebSearch((prev) => !prev);
+                }}
+                className={`min-h-[34px] px-2.5 py-1 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1.5 cursor-pointer transition ${
+                  useWebSearch && selectedModel === 'gemini-helium'
+                    ? 'bg-blue-600/20 border-blue-500 text-blue-200'
+                    : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-slate-200'
+                }`}
+                title="تفعيل البحث في الويب الموثق"
+              >
+                <Globe className="w-3.5 h-3.5 shrink-0" />
+                <span>بحث ويب</span>
+              </button>
+            </div>
           </div>
 
           {/* Messages Container */}
@@ -313,6 +353,25 @@ export const TeacherAiChatWidget: React.FC<TeacherAiChatWidgetProps> = ({
                     <p className="whitespace-pre-line">
                       {m.text}
                     </p>
+                    {isAi && Array.isArray(m.sources) && m.sources.length > 0 && (
+                      <div className="mt-2 pt-2 border-t border-slate-800 space-y-1">
+                        <span className="block text-[10px] font-bold text-blue-300">المصادر الموثقة:</span>
+                        <div className="flex flex-wrap gap-1.5">
+                          {m.sources.map((src, sIdx) => (
+                            <a
+                              key={`${src.url}-${sIdx}`}
+                              href={src.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 text-[10px] text-blue-300 hover:text-blue-200 underline max-w-full truncate"
+                            >
+                              <span className="truncate max-w-[190px]">{src.title || src.url}</span>
+                              <ExternalLink className="w-2.5 h-2.5 shrink-0" />
+                            </a>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                     <span className="block text-[8px] text-slate-500 text-left mt-1.5 select-none font-mono">
                       {new Date(m.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                     </span>

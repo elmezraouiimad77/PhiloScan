@@ -23,25 +23,82 @@ import AnalyticalReport from './AnalyticalReport';
 import DataSyncHub from './DataSyncHub';
 import PrintReportPortal from './PrintReportPortal';
 import TeacherNotificationsCenter from './TeacherNotificationsCenter';
-import type { AnalysisVerificationResponse, PedagogicalNotification } from '../types';
+import TeacherIntegrityPanel from './TeacherIntegrityPanel';
+import PedagogicalResourcesPanel from './PedagogicalResourcesPanel';
+import TeacherAiLabPanel from './TeacherAiLabPanel';
+import ActiveSessionsRepresentationsWidget from './ActiveSessionsRepresentationsWidget';
+import type { AnalysisVerificationResponse, ContactMessage, PedagogicalNotification, ViolationEventRecord } from '../types';
+import {
+  NON_PUNITIVE_POLICY_NOTICE_AR,
+  computeIntegrityAnalytics,
+  getReviewStatusLabelAr,
+  getViolationStatusLabelAr,
+  getViolationTypeLabelAr,
+  type StudentIntegrityProfile,
+} from '../lib/answerIntegrity';
 import {
   saveLocalSubmissions,
   saveLocalSubmission,
   deleteLocalSubmission,
   saveLocalSessions,
+  saveLocalSession,
+  deleteLocalSession,
+  saveLocalForms,
+  saveLocalForm,
+  deleteLocalForm,
   getLocalSubmissions,
   getLocalSessions,
+  getLocalForms,
+  enqueuePendingFormSync,
+  getPendingFormSyncs,
+  removePendingFormSync,
+  enqueuePendingSessionSync,
+  getPendingSessionSyncs,
+  removePendingSessionSync,
+  enqueuePendingSubmissionSync,
+  getPendingSubmissionSyncs,
+  removePendingSubmissionSync,
+  mergeSubmissionsPreferringPending,
 } from '../lib/localStore';
 import {
+  clearTeacherProfileCache,
   ensureTeacherProfileInFirestore,
-  syncSessionToFirestore,
-  syncSubmissionToFirestore,
+  createSessionInFirestore,
+  saveSessionToFirestore,
+  deleteSessionInFirestore,
+  toggleSessionFreezeInFirestore,
+  toggleSessionSupervisedInFirestore,
+  updateSessionWeightsInFirestore,
+  saveFormToFirestore,
+  deleteFormInFirestore,
+  sanitizeQuestionsForFirestore,
+  repairUnpublishedSessionsInFirestore,
+  saveSubmissionToFirestore,
+  deleteSubmissionInFirestore,
   subscribeTeacherSubmissionsFirestore,
   fetchSubmissionsFromFirestore,
+  fetchSubmissionsFromFirestoreDetailed,
   fetchSessionsFromFirestore,
   fetchFormsFromFirestore,
+  fetchSessionViolationEventsFromFirestore,
+  subscribeSessionViolationEventsFirestore,
 } from '../lib/firestoreSync';
+import {
+  deriveLegacySessionFlags,
+  getThinkingStyleDisplayLabel,
+  matchesThinkingStyleFilter,
+  normalizeSessionLifecycle,
+  SESSION_LIFECYCLE_META,
+} from '../lib/domainContracts';
 import { formatFirebaseAuthErrorAr } from '../lib/workspaceAuth';
+import {
+  DEFAULT_SUPERVISED_MODE,
+  formatLastUpdatedTimeAr,
+  resolveLiveConnectionView,
+  resolveSessionFormBinding,
+} from '../lib/sessionBinding';
+import { scrubProjectorSummary } from '../lib/classroomInsights';
+import ProfileGroupsPanel from './ProfileGroupsPanel';
 import { 
   ShieldCheck, 
   ShieldAlert,
@@ -100,6 +157,7 @@ import {
   Volume2,
   VolumeX,
   Wifi,
+  WifiOff,
   AlertTriangle,
   CheckCircle2,
   Layers,
@@ -117,7 +175,8 @@ import {
   Ban,
   Flame,
   Snowflake,
-  Package
+  Package,
+  MoreHorizontal
 } from 'lucide-react';
 import { 
   ResponsiveContainer, 
@@ -841,9 +900,49 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
   const [sessions, setSessions] = useState<DiagnosticSession[]>([]);
   const [selectedSessionId, setSelectedSessionId] = useState<string>('all');
   const [teachersList, setTeachersList] = useState<any[]>([]);
+  const [adminOverview, setAdminOverview] = useState<{
+    generatedAt?: string;
+    teachersCount: number;
+    activeTeachersCount: number;
+    disabledTeachersCount: number;
+    schoolsCount: number;
+    provincesCount: number;
+    institutions: Array<{ name: string; teachersCount: number; provinces: string[] }>;
+    privateAggregates: {
+      status: 'unavailable' | 'available';
+      reason?: string;
+      sessionsCount: number | null;
+      submissionsCount: number | null;
+      studentsCount: number | null;
+    };
+  } | null>(null);
   const [activeAdminTab, setActiveAdminTab] = useState<'teachers' | 'institutions' | 'stats' | 'content' | 'system' | 'sessions' | 'reports'>('teachers');
   const [userReports, setUserReports] = useState<any[]>([]);
   const [isLoadingReports, setIsLoadingReports] = useState<boolean>(false);
+  const [contactMessages, setContactMessages] = useState<ContactMessage[]>([]);
+  const [isLoadingContactMessages, setIsLoadingContactMessages] = useState<boolean>(false);
+  const [adminReportsSubTab, setAdminReportsSubTab] = useState<'reports' | 'contact'>('reports');
+  const [systemDiagnostics, setSystemDiagnostics] = useState<{
+    checking: boolean;
+    ok: boolean | null;
+    latencyMs: number | null;
+    uptimeSeconds: number | null;
+    geminiConfigured: boolean | null;
+    firebaseConfigured: boolean | null;
+    authActive: boolean;
+    checkedAt: string | null;
+    error: string | null;
+  }>({
+    checking: false,
+    ok: null,
+    latencyMs: null,
+    uptimeSeconds: null,
+    geminiConfigured: null,
+    firebaseConfigured: null,
+    authActive: false,
+    checkedAt: null,
+    error: null,
+  });
   const [editingTeacher, setEditingTeacher] = useState<any | null>(null);
   const [disabledTeacherIds, setDisabledTeacherIds] = useState<string[]>([]);
   const [systemConfig, setSystemConfig] = useState({
@@ -854,7 +953,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
   });
   
   // Tab states for teacher workspace
-  const [teacherActiveTab, setTeacherActiveTab] = useState<'monitoring' | 'sessions' | 'formBank' | 'analytics' | 'notifications' | 'sync'>('monitoring');
+  const [teacherActiveTab, setTeacherActiveTab] = useState<'monitoring' | 'sessions' | 'formBank' | 'resources' | 'aiLab' | 'analytics' | 'notifications' | 'sync'>('monitoring');
   const [monitoringSubTab, setMonitoringSubTab] = useState<'analytics' | 'proctoring'>('analytics');
   const [reportDrawerSessionId, setReportDrawerSessionId] = useState<string | null>(null);
   const [pedagogicalUnreadCount, setPedagogicalUnreadCount] = useState<number>(0);
@@ -864,9 +963,32 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
   const [useSimulationData, setUseSimulationData] = useState<boolean>(false);
   const [activePerceptionChartTab, setActivePerceptionChartTab] = useState<'source' | 'feeling' | 'goal' | 'debate' | 'rating'>('source');
   const [realtimeStatus, setRealtimeStatus] = useState<'connected' | 'reconnecting' | 'offline'>('reconnecting');
+  const [liveSyncMeta, setLiveSyncMeta] = useState<{
+    fromCache: boolean;
+    authoritative: boolean;
+    lastUpdatedAt: string | null;
+  }>({ fromCache: false, authoritative: false, lastUpdatedAt: null });
+  const [isManualSyncing, setIsManualSyncing] = useState<boolean>(false);
+  const [isBrowserOnline, setIsBrowserOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
   const [soundMuted, setSoundMuted] = useState<boolean>(() => localStorage.getItem('philoscan_sound_muted') === 'true');
   const [printReportMode, setPrintReportMode] = useState<'student' | 'cohort' | null>(null);
   const [liveArrivalToastSub, setLiveArrivalToastSub] = useState<StudentSubmission | null>(null);
+
+  useEffect(() => {
+    const handleOnline = () => setIsBrowserOnline(true);
+    const handleOffline = () => {
+      setIsBrowserOnline(false);
+      setRealtimeStatus('offline');
+    };
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
 
   // --- START REAL-TIME PROCTORING MONITORING ENGINE ---
   const [liveProctoringData, setLiveProctoringData] = useState<any>(null);
@@ -885,8 +1007,89 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
   const [showBellNotifications, setShowBellNotifications] = useState(false);
   const [bellCount, setBellCount] = useState(0);
   const [selectedProctorStudentHistory, setSelectedProctorStudentHistory] = useState<any | null>(null);
+  const [sessionViolationEvents, setSessionViolationEvents] = useState<ViolationEventRecord[]>([]);
   const [showPresentationMode, setShowPresentationMode] = useState<boolean>(false);
   const [presentationTab, setPresentationTab] = useState<'trends' | 'axes' | 'overview'>('overview');
+  const [showMoreMenu, setShowMoreMenu] = useState<boolean>(false);
+  const presentationReturnTabRef = React.useRef<'monitoring' | 'sessions' | 'analytics' | null>(null);
+  const enrichmentTriedRef = React.useRef<Set<string>>(new Set());
+
+  const openZeroPiiProjector = () => {
+    presentationReturnTabRef.current =
+      teacherActiveTab === 'monitoring' || teacherActiveTab === 'sessions' || teacherActiveTab === 'analytics'
+        ? teacherActiveTab
+        : 'monitoring';
+    setTeacherActiveTab('analytics');
+    setShowPresentationMode(true);
+  };
+
+  const closeZeroPiiProjector = () => {
+    setShowPresentationMode(false);
+    if (presentationReturnTabRef.current) {
+      setTeacherActiveTab(presentationReturnTabRef.current);
+      presentationReturnTabRef.current = null;
+    }
+  };
+
+  // Silently enrich instant heuristic submissions with Gemini in the background (max 2 per cycle, never blocks UI)
+  useEffect(() => {
+    if (!loggedInTeacher || !isBrowserOnline || teacherSession?.token === 'demo-token') return;
+    const candidates = submissions
+      .filter((s) => {
+        if (!s?.id || enrichmentTriedRef.current.has(s.id)) return false;
+        const src = (s.analysis as any)?.analysisSource;
+        const origin = s.signedEnvelope?.analysisOrigin;
+        return (src === 'heuristic' || origin === 'heuristic') && s.sessionId && s.answers;
+      })
+      .slice(0, 2);
+    if (candidates.length === 0) return;
+
+    let cancelled = false;
+    candidates.forEach((sub) => enrichmentTriedRef.current.add(sub.id));
+
+    (async () => {
+      try {
+        const headers = await getTeacherRequestHeaders(teacherSession?.token, {
+          'Content-Type': 'application/json',
+        });
+        if (!headers['Authorization'] || cancelled) return;
+
+        for (const sub of candidates) {
+          if (cancelled) break;
+          try {
+            const resp = await fetch('/api/submissions/enrich-ai', {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({
+                sessionId: sub.sessionId,
+                answers: sub.answers,
+                reliabilityIndex: sub.reliabilityIndex ?? 100,
+                violations: sub.violations || [],
+              }),
+            });
+            if (!resp.ok) continue;
+            const json = await resp.json().catch(() => ({}));
+            if (json?.success && json?.analysisOrigin === 'gemini' && json?.analysis && !cancelled) {
+              const upgraded: StudentSubmission = {
+                ...sub,
+                analysis: { ...json.analysis, analysisSource: 'gemini' },
+              };
+              setSubmissions((prev) => prev.map((item) => (item.id === sub.id ? upgraded : item)));
+              saveLocalSubmission(upgraded).catch(() => {});
+            }
+          } catch {
+            // Silent background fallback; student & teacher keep instant heuristic result
+          }
+        }
+      } catch {
+        // Ignore header fetch issues during background enrichment
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [loggedInTeacher, isBrowserOnline, submissions, teacherSession?.token]);
 
   const playAlertSound = () => {
     try {
@@ -933,51 +1136,296 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
     }
   };
 
-  const handleToggleSupervisedMode = async (sessionId: string) => {
+  const mirrorSessionToServerApi = async (sess: DiagnosticSession): Promise<boolean> => {
     try {
-      const headers = await getTeacherRequestHeaders(teacherSession?.token);
-      const response = await fetch(`/api/sessions/${sessionId}/toggle-supervised`, {
+      const headers = await getTeacherRequestHeaders(teacherSessionRef.current?.token, {
+        'Content-Type': 'application/json',
+      }).catch(() => ({} as Record<string, string>));
+      if (!headers['Authorization']) return false;
+      const resp = await fetch('/api/sessions', {
         method: 'POST',
         headers,
+        body: JSON.stringify({
+          sessionId: sess.sessionId,
+          ownerRef: sess.ownerRef || '',
+          institution: sess.institution,
+          province: sess.province,
+          level: sess.level,
+          stream: sess.stream,
+          classNumber: sess.classNumber,
+          title: sess.title,
+          formId: sess.formId,
+          formTitle: sess.formTitle,
+          questions: Array.isArray(sess.questions)
+            ? sanitizeQuestionsForFirestore(sess.questions, 100)
+            : undefined,
+          supervisedMode: Boolean(sess.supervisedMode),
+          isFrozen: Boolean(sess.isFrozen),
+          isActive: sess.isActive !== false && !sess.isFrozen,
+          createdAt: sess.createdAt,
+        }),
       });
-      if (!response.ok) throw new Error('فشل تعديل موضع المراقبة التدقيقية.');
-      const data = await response.json();
-      
-      // Update local sessions array details
-      setSessions(prev => prev.map(s => s.sessionId === sessionId ? { ...s, supervisedMode: data.supervisedMode } : s));
-      showToast(
-        data.supervisedMode
-          ? 'تم تفعيل "الوضع التشخيصي المراقب" بنجاح للجلسة المحددة.'
-          : 'تم إيقاف "الوضع التشخيصي المراقب" بنجاح للجلسة المحددة.',
-        'success'
-      );
+      return resp.ok;
+    } catch {
+      return false;
+    }
+  };
+
+  const syncSessionFlagToServerApi = async (
+    sess: DiagnosticSession | undefined,
+    sessionId: string,
+    mode: 'supervised' | 'freeze',
+    value: boolean
+  ): Promise<boolean> => {
+    try {
+      const headers = await getTeacherRequestHeaders(teacherSessionRef.current?.token, {
+        'Content-Type': 'application/json',
+      }).catch(() => ({} as Record<string, string>));
+      if (!headers['Authorization']) return false;
+      const endpoint =
+        mode === 'supervised'
+          ? `/api/sessions/${encodeURIComponent(sessionId)}/toggle-supervised`
+          : `/api/sessions/${encodeURIComponent(sessionId)}/toggle-freeze`;
+      const bodyPayload = mode === 'supervised' ? { supervisedMode: value } : { isFrozen: value };
+      const resp = await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(bodyPayload),
+      });
+      if (resp.ok) return true;
+      if (resp.status === 404 && sess) {
+        return await mirrorSessionToServerApi({
+          ...sess,
+          ...(mode === 'supervised'
+            ? { supervisedMode: value }
+            : { isFrozen: value, isActive: !value }),
+        });
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  };
+
+  const handlePublishOrRepairSession = async (sess: DiagnosticSession) => {
+    const cleanId = String(sess?.sessionId || '').toUpperCase().trim();
+    if (!cleanId) return;
+    setPublishingSessionId(cleanId);
+    const nowIso = new Date().toISOString();
+    try {
+      if (auth.currentUser) {
+        await ensureTeacherProfileOnce(auth.currentUser);
+        const saveRes = await saveSessionToFirestore({ ...sess, sessionId: cleanId });
+        if (saveRes.ok) {
+          await removePendingSessionSync(cleanId);
+          await saveLocalSession(saveRes.session);
+          await mirrorSessionToServerApi(saveRes.session);
+          setSessions((prev) =>
+            prev.map((item) => (item.sessionId.toUpperCase() === cleanId ? saveRes.session : item))
+          );
+          setCreatedSession((prev) =>
+            prev && prev.sessionId.toUpperCase() === cleanId ? saveRes.session : prev
+          );
+          setSharingSession((prev: any) =>
+            prev && String(prev.sessionId || '').toUpperCase() === cleanId ? saveRes.session : prev
+          );
+          showToast('تم نشر الجلسة وتفعيل رمزها في السحابة! يمكن للتلاميذ الدخول الآن.', 'success');
+          return;
+        }
+        if (saveRes.skippedOwnershipMismatch) {
+          await removePendingSessionSync(cleanId);
+          showToast('هذه الجلسة مسجلة في Firestore لحساب آخر؛ تم تجاهل نشرها لهذا الحساب.');
+          return;
+        }
+        const pendingSession: DiagnosticSession = {
+          ...saveRes.session,
+          sessionId: cleanId,
+          syncState: 'cloud_pending',
+          localUpdatedAt: nowIso,
+        };
+        await saveLocalSession(pendingSession);
+        await enqueuePendingSessionSync({
+          sessionId: cleanId,
+          action: 'update',
+          teacherEmail: loggedInTeacher || '',
+          payload: pendingSession,
+          queuedAt: nowIso,
+          attempts: 1,
+          lastError: saveRes.error,
+        });
+        showToast(saveRes.error || 'تعذر نشر الجلسة في Firestore حالياً. تحقق من اتصال الإنترنت أو صلاحية الحساب.', 'error');
+        return;
+      }
+
+      // No Firebase user session (e.g., admin secret session): attempt Express API publish
+      const mirrored = await mirrorSessionToServerApi({ ...sess, sessionId: cleanId, ownerRef: '' });
+      if (mirrored) {
+        const syncedSess: DiagnosticSession = {
+          ...sess,
+          sessionId: cleanId,
+          ownerRef: '',
+          syncState: 'synced',
+          cloudSyncedAt: nowIso,
+        };
+        await removePendingSessionSync(cleanId);
+        await saveLocalSession(syncedSess);
+        setSessions((prev) =>
+          prev.map((item) => (item.sessionId.toUpperCase() === cleanId ? syncedSess : item))
+        );
+        setCreatedSession((prev) =>
+          prev && prev.sessionId.toUpperCase() === cleanId ? syncedSess : prev
+        );
+        setSharingSession((prev: any) =>
+          prev && String(prev.sessionId || '').toUpperCase() === cleanId ? syncedSess : prev
+        );
+        showToast('تم تفعيل رمز الجلسة عبر الخادم بنجاح!', 'success');
+      } else {
+        showToast('يرجى ربط حساب غوغل (Firebase) لنشر الجلسة وتفعيل الرمز للتلاميذ.', 'error');
+      }
+    } catch (err: any) {
+      showToast(err?.message || 'حدث خطأ أثناء نشر الجلسة.', 'error');
+    } finally {
+      setPublishingSessionId(null);
+    }
+  };
+
+  const handleToggleSupervisedMode = async (sessionId: string) => {
+    const targetSession = sessions.find((s) => s.sessionId === sessionId);
+    const nextSupervised = !targetSession?.supervisedMode;
+    const nowIso = new Date().toISOString();
+
+    try {
+      const res = auth.currentUser
+        ? await toggleSessionSupervisedInFirestore(sessionId, nextSupervised)
+        : { ok: false, error: 'no_firebase_auth' };
+      const serverOk = await syncSessionFlagToServerApi(targetSession, sessionId, 'supervised', nextSupervised);
+
+      if (res.ok || (!auth.currentUser && serverOk)) {
+        const updatedSession: DiagnosticSession | undefined = targetSession
+          ? {
+              ...targetSession,
+              supervisedMode: nextSupervised,
+              updatedAt: nowIso,
+              syncState: 'synced',
+              cloudSyncedAt: nowIso,
+            }
+          : undefined;
+        if (updatedSession) await saveLocalSession(updatedSession);
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.sessionId === sessionId
+              ? { ...s, supervisedMode: nextSupervised, syncState: 'synced', cloudSyncedAt: nowIso }
+              : s
+          )
+        );
+        showToast(
+          nextSupervised
+            ? 'تم تفعيل "الوضع التشخيصي المراقب" بنجاح.'
+            : 'تم إيقاف "الوضع التشخيصي المراقب" بنجاح.',
+          'success'
+        );
+      } else {
+        if (targetSession) {
+          const pendingSession: DiagnosticSession = {
+            ...targetSession,
+            supervisedMode: nextSupervised,
+            updatedAt: nowIso,
+            syncState: 'cloud_pending',
+            localUpdatedAt: nowIso,
+          };
+          await saveLocalSession(pendingSession);
+          await enqueuePendingSessionSync({
+            sessionId,
+            action: 'update',
+            teacherEmail: loggedInTeacher,
+            payload: pendingSession,
+            queuedAt: nowIso,
+            attempts: 1,
+            lastError: res.error,
+          });
+          setSessions((prev) => prev.map((s) => (s.sessionId === sessionId ? pendingSession : s)));
+        }
+        showToast('تعذر تحديث الوضع المراقب سحابياً؛ تم الحفظ محلياً بانتظار المزامنة.', 'error');
+      }
     } catch (err: any) {
       console.error(err);
-      showToast(err.message || 'حدث خطأ أثناء إجراء الاتصال بالخادم الرئيسي.', 'error');
+      showToast(err.message || 'حدث خطأ أثناء تحديث الوضع المراقب.', 'error');
     }
   };
 
   const handleToggleFreezeSession = async (sessionId: string) => {
+    const targetSession = sessions.find((s) => s.sessionId === sessionId);
+    const nextFrozen = !targetSession?.isFrozen;
+    const nowIso = new Date().toISOString();
+
     try {
-      const headers = await getTeacherRequestHeaders(teacherSession?.token);
-      const response = await fetch(`/api/sessions/${sessionId}/toggle-freeze`, {
-        method: 'POST',
-        headers,
-      });
-      if (!response.ok) throw new Error('فشل تعديل حالة تجميد الجلسة.');
-      const data = await response.json();
-      
-      // Update local sessions array details
-      setSessions(prev => prev.map(s => s.sessionId === sessionId ? { ...s, isFrozen: data.isFrozen } : s));
-      showToast(
-        data.isFrozen
-          ? 'تم تجميد الجلسة بنجاح وإيقاف استقبال الردود الجديدة.'
-          : 'تم إلغاء تجميد الجلسة بنجاح، ويمكن للتلاميذ تقديم ردودهم.',
-        'success'
-      );
+      const res = auth.currentUser
+        ? await toggleSessionFreezeInFirestore(sessionId, nextFrozen)
+        : { ok: false, error: 'no_firebase_auth' };
+      const serverOk = await syncSessionFlagToServerApi(targetSession, sessionId, 'freeze', nextFrozen);
+
+      if (res.ok || (!auth.currentUser && serverOk)) {
+        const nextLifecycle = nextFrozen ? 'frozen' : 'active';
+        const nextFlags = deriveLegacySessionFlags(nextLifecycle);
+        const updatedSession: DiagnosticSession | undefined = targetSession
+          ? {
+              ...targetSession,
+              isFrozen: nextFlags.isFrozen,
+              isActive: nextFlags.isActive,
+              lifecycleState: nextLifecycle,
+              updatedAt: nowIso,
+              syncState: 'synced',
+              cloudSyncedAt: nowIso,
+            }
+          : undefined;
+        if (updatedSession) await saveLocalSession(updatedSession);
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.sessionId === sessionId
+              ? {
+                  ...s,
+                  isFrozen: nextFlags.isFrozen,
+                  isActive: nextFlags.isActive,
+                  lifecycleState: nextLifecycle,
+                  syncState: 'synced',
+                  cloudSyncedAt: nowIso,
+                }
+              : s
+          )
+        );
+        showToast(
+          nextFrozen
+            ? 'تم تجميد الجلسة وإيقاف استقبال الردود الجديدة.'
+            : 'تم إلغاء تجميد الجلسة، ويمكن للتلاميذ تقديم ردودهم.',
+          'success'
+        );
+      } else {
+        if (targetSession) {
+          const pendingSession: DiagnosticSession = {
+            ...targetSession,
+            isFrozen: nextFrozen,
+            isActive: !nextFrozen,
+            updatedAt: nowIso,
+            syncState: 'cloud_pending',
+            localUpdatedAt: nowIso,
+          };
+          await saveLocalSession(pendingSession);
+          await enqueuePendingSessionSync({
+            sessionId,
+            action: 'update',
+            teacherEmail: loggedInTeacher,
+            payload: pendingSession,
+            queuedAt: nowIso,
+            attempts: 1,
+            lastError: res.error,
+          });
+          setSessions((prev) => prev.map((s) => (s.sessionId === sessionId ? pendingSession : s)));
+        }
+        showToast('تعذر تحديث حالة التجميد سحابياً؛ تم الحفظ محلياً بانتظار المزامنة.', 'error');
+      }
     } catch (err: any) {
       console.error(err);
-      showToast(err.message || 'حدث خطأ أثناء الاتصال بالخادم لتجميد/إلغاء تجميد الجلسة.', 'error');
+      showToast(err.message || 'حدث خطأ أثناء تعديل حالة تجميد الجلسة.', 'error');
     }
   };
 
@@ -1164,10 +1612,6 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
     `<form id="moroccan-philosophy-quiz">\n  <label>ما هو المفهوم الفلسفي الأقرب إليك؟ (الوعي، المنهج، الحرية، العدالة)</label>\n  <input type="text" name="preferred_concept" placeholder="اكتب المفهوم المختار..." />\n  \n  <label>هل تؤيد مقولة الشك طريق اليقين المعرفي؟</label>\n  <select name="doubt_opinion">\n    <option value="agree">أوافق تماماً</option>\n    <option value="neutral">محايد</option>\n    <option value="disagree">أرفض بشدة</option>\n  </select>\n</form>`
   );
   const [importedFields, setImportedFields] = useState<any[]>([]);
-  const [customFormsList, setCustomFormsList] = useState<any[]>([
-    { id: 'custom-1', title: 'تشخيص مهارات الاستدلال والاستنباط', fieldCount: 4, type: 'visual' },
-    { id: 'custom-2', title: 'استبيان تمثلات الحرية والمسؤولية الأخلاقية', fieldCount: 2, type: 'imported' }
-  ]);
   
   // Dialog state for viewing/deploying a form
   const [selectedPreviewForm, setSelectedPreviewForm] = useState<any | null>(null);
@@ -1322,18 +1766,10 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
   const [loading, setLoading] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
 
-  // Derived Admin Averages and Statistics
-  const adminTotalStudents = submissions.length;
-  const adminAvgCritical = adminTotalStudents ? Math.round(submissions.reduce((acc, s) => acc + s.analysis.metrics.criticalThinking, 0) / adminTotalStudents) : 68;
-  const adminAvgCuriosity = adminTotalStudents ? Math.round(submissions.reduce((acc, s) => acc + s.analysis.metrics.cognitiveCuriosity, 0) / adminTotalStudents) : 74;
-  const adminAvgShallow = adminTotalStudents ? Math.round(submissions.reduce((acc, s) => acc + s.analysis.metrics.shallowThinking, 0) / adminTotalStudents) : 41;
-  const adminAvgFear = adminTotalStudents ? Math.round(submissions.reduce((acc, s) => acc + s.analysis.metrics.cognitiveFear, 0) / adminTotalStudents) : 32;
-
-  const adminUniqueSchools = Array.from(new Set([
-    ...teachersList.map(t => t.school),
-    ...sessions.map(s => s.institution),
-    ...submissions.map(sub => sub.institution)
-  ].filter(Boolean)));
+  // Derived Admin Metadata (Phase B0: derived STRICTLY from teacher accounts; zero reads of private sessions/submissions)
+  const adminUniqueSchools = Array.from(
+    new Set(teachersList.map((t) => t.school).filter(Boolean))
+  );
   const [actionLoading, setActionLoading] = useState(false);
 
   const [toast, setToast] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
@@ -1342,6 +1778,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
   const [copiedSessionId, setCopiedSessionId] = useState<string | null>(null);
   const [copiedLinkSessionId, setCopiedLinkSessionId] = useState<string | null>(null);
   const [createdSession, setCreatedSession] = useState<DiagnosticSession | null>(null);
+  const [publishingSessionId, setPublishingSessionId] = useState<string | null>(null);
 
   // User Tutorial popup control
   const [showTutorial, setShowTutorial] = useState(false);
@@ -1541,25 +1978,6 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
     }
   };
 
-  const handleSaveCustomForm = (method: 'visual' | 'html') => {
-    let title = customFormTitle.trim();
-    if (!title) {
-      title = method === 'visual' ? 'استمارة تشخيصية بصرية جديدة' : 'استمارة مستوردة كودياً';
-    }
-
-    const newFormObj = {
-      id: 'custom-' + Date.now(),
-      title,
-      fieldCount: method === 'visual' ? builderFields.length : importedFields.length,
-      type: method,
-      fields: method === 'visual' ? [...builderFields] : [...importedFields]
-    };
-
-    setCustomFormsList(prev => [newFormObj, ...prev]);
-    showToast(`تم حفظ ونشر "${title}" في بنك الاستمارات بنجاح.`);
-    setTeacherActiveTab('formBank');
-  };
-
   // Notifications state
   const [notifications, setNotifications] = useState<{
     id: string;
@@ -1574,6 +1992,39 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
   }[]>([]);
   const [showNotificationsDropdown, setShowNotificationsDropdown] = useState(false);
   const isFirstSubmissionsLoad = React.useRef(true);
+  const hasCompletedAuthoritativeCloudLoadRef = React.useRef(false);
+  const ensuredTeacherProfileUidRef = React.useRef<string | null>(null);
+  const hasShownAutoRepairToastRef = React.useRef<boolean>(false);
+  const [firebaseTeacherUid, setFirebaseTeacherUid] = useState<string | null>(null);
+  const teacherSessionRef = React.useRef(teacherSession);
+  teacherSessionRef.current = teacherSession;
+  const submissionsRef = React.useRef<StudentSubmission[]>(submissions);
+  submissionsRef.current = submissions;
+
+  const ensureTeacherProfileOnce = async (firebaseUser: typeof auth.currentUser): Promise<boolean> => {
+    if (!firebaseUser || firebaseUser.isAnonymous || !firebaseUser.emailVerified) return false;
+    const lowerEmail = firebaseUser.email ? firebaseUser.email.toLowerCase().trim() : '';
+    if (!lowerEmail) return false;
+    if (lowerEmail === 'phillofikr@gmail.com') {
+      ensuredTeacherProfileUidRef.current = firebaseUser.uid;
+      return true;
+    }
+    if (ensuredTeacherProfileUidRef.current === firebaseUser.uid) return true;
+    const currentSession = teacherSessionRef.current;
+    const state = await ensureTeacherProfileInFirestore({
+      fullName: firebaseUser.displayName || currentSession?.fullName || 'الأستاذ المفوّض الموجه',
+      school: currentSession?.school || undefined,
+      regionalAcademy: currentSession?.regionalAcademy || undefined,
+      province: currentSession?.province || undefined,
+      specialty: currentSession?.specialty || 'مادة الفلسفة',
+      yearsOfExperience: currentSession?.yearsOfExperience,
+    });
+    if (state.exists && !state.isDisabled) {
+      ensuredTeacherProfileUidRef.current = firebaseUser.uid;
+      return true;
+    }
+    return false;
+  };
 
   // Helper helper to play a dual-tone Web Audio notification chime (no external dependency)
   const playNotificationSound = () => {
@@ -1652,153 +2103,351 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
     showToast(`وصلت استمارة مباشرة من التلميذ(ة): ${sub.studentName} (قسم ${newNotif.classNumber})`, 'success');
   };
 
-  const fetchSubmissions = async () => {
+  const fetchSubmissions = async (explicitSessionIds?: unknown) => {
     if (!loggedInTeacher) return;
     try {
-      const url = `/api/submissions?email=${encodeURIComponent(loggedInTeacher)}&role=${teacherSession?.role || 'teacher'}`;
-      const authHeaders = await getTeacherRequestHeaders(teacherSession?.token);
-      const [serverResult, cachedLocal, cloudSubs] = await Promise.all([
-        fetch(url, { headers: authHeaders })
-          .then(async (res) => (res.ok ? ((await res.json()).submissions as StudentSubmission[]) || [] : null))
-          .catch(() => null),
-        getLocalSubmissions(loggedInTeacher).catch(() => [] as StudentSubmission[]),
-        auth.currentUser ? fetchSubmissionsFromFirestore().catch(() => [] as StudentSubmission[]) : Promise.resolve([] as StudentSubmission[]),
-      ]);
-
-      const mergedMap = new Map<string, StudentSubmission>();
-      cachedLocal.forEach((s) => {
-        if (s?.id) mergedMap.set(s.id, s);
-      });
-      cloudSubs.forEach((s) => {
-        if (s?.id) mergedMap.set(s.id, { ...(mergedMap.get(s.id) || {}), ...s });
-      });
-
-      const serverIds = new Set<string>();
-      if (Array.isArray(serverResult)) {
-        serverResult.forEach((s) => {
-          if (s?.id) {
-            serverIds.add(s.id);
-            mergedMap.set(s.id, { ...(mergedMap.get(s.id) || {}), ...s });
-          }
-        });
-      }
-
-      const merged = Array.from(mergedMap.values()).sort((a, b) =>
-        String(b.submittedAt || '').localeCompare(String(a.submittedAt || ''))
+      const safeExplicitIds = Array.isArray(explicitSessionIds)
+        ? explicitSessionIds.map((id) => String(id || '').toUpperCase().trim()).filter(Boolean)
+        : [];
+      const localSessList = await getLocalSessions(loggedInTeacher).catch(() => [] as DiagnosticSession[]);
+      const knownSessionIds = Array.from(
+        new Set([
+          ...safeExplicitIds,
+          ...sessions.map((s) => String(s.sessionId || '').toUpperCase().trim()),
+          ...localSessList.map((s) => String(s.sessionId || '').toUpperCase().trim()),
+        ].filter(Boolean))
       );
 
-      // Re-hydrate fresh containers with any local/Firestore submissions missing on server
-      if (Array.isArray(serverResult)) {
-        const missingOnServer = merged.filter((s) => s?.id && !serverIds.has(s.id));
-        if (missingOnServer.length > 0) {
-          const syncHeaders = await getTeacherRequestHeaders(teacherSession?.token, {
-            'Content-Type': 'application/json',
-          });
-          fetch('/api/sync/reconcile', {
-            method: 'POST',
-            headers: syncHeaders,
-            body: JSON.stringify({
-              teacherEmail: loggedInTeacher,
-              role: teacherSession?.role || 'teacher',
-              localSubmissions: missingOnServer,
-            }),
-          }).catch(() => {});
-        }
-      }
+      const [cachedLocal, initialPending] = await Promise.all([
+        getLocalSubmissions(loggedInTeacher, knownSessionIds).catch(() => [] as StudentSubmission[]),
+        getPendingSubmissionSyncs(loggedInTeacher).catch(() => []),
+      ]);
 
-      if (merged.length > 0) {
-        await saveLocalSubmissions(merged);
-      }
-
-      setSubmissions((prevSubmissions) => {
-        if (isFirstSubmissionsLoad.current) {
-          isFirstSubmissionsLoad.current = false;
-        } else {
-          const previousIds = new Set(prevSubmissions.map((s) => s.id));
-          const brandNew = merged.filter((s) => !previousIds.has(s.id));
-          if (brandNew.length > 0) {
-            brandNew.forEach((s) => notifyIncomingSubmission(s));
+      // Flush queued submission upserts/deletions to Firestore when authenticated
+      if (auth.currentUser && initialPending.length > 0) {
+        await ensureTeacherProfileOnce(auth.currentUser);
+        for (const item of initialPending) {
+          if (item.action === 'delete') {
+            const delRes = await deleteSubmissionInFirestore(item.submissionId);
+            if (delRes.ok) {
+              await removePendingSubmissionSync(item.submissionId);
+              await deleteLocalSubmission(item.submissionId);
+            } else {
+              await enqueuePendingSubmissionSync({
+                ...item,
+                attempts: (item.attempts || 0) + 1,
+                lastError: delRes.error,
+              });
+            }
+          } else if (item.payload) {
+            const saveRes = await saveSubmissionToFirestore(item.payload);
+            if (saveRes.ok) {
+              await removePendingSubmissionSync(item.submissionId);
+              await saveLocalSubmission(saveRes.submission);
+            } else {
+              await enqueuePendingSubmissionSync({
+                ...item,
+                attempts: (item.attempts || 0) + 1,
+                lastError: saveRes.error,
+              });
+            }
           }
         }
-        return merged;
+      }
+
+      if (auth.currentUser) {
+        await ensureTeacherProfileOnce(auth.currentUser);
+      }
+
+      const [cloudDetailed, remainingPending, latestLocalSubs] = await Promise.all([
+        auth.currentUser
+          ? fetchSubmissionsFromFirestoreDetailed(
+              undefined,
+              knownSessionIds.length > 0 ? knownSessionIds : undefined
+            ).catch((err) => ({
+              items: [] as StudentSubmission[],
+              authoritative: false,
+              error: err?.message || 'fetch_failed',
+            }))
+          : Promise.resolve({ items: [] as StudentSubmission[], authoritative: false }),
+        getPendingSubmissionSyncs(loggedInTeacher).catch(() => []),
+        getLocalSubmissions(loggedInTeacher, knownSessionIds).catch(() => cachedLocal),
+      ]);
+
+      const merged = mergeSubmissionsPreferringPending(
+        cloudDetailed.items,
+        latestLocalSubs,
+        remainingPending,
+        { pruneMissingSyncedFromCloud: cloudDetailed.authoritative }
+      );
+
+      const mergedIds = new Set(merged.map((m) => m.id));
+      await Promise.all([
+        merged.length > 0 ? saveLocalSubmissions(merged) : Promise.resolve(),
+        cloudDetailed.authoritative
+          ? Promise.all(
+              latestLocalSubs
+                .filter((ls) => ls.id && !mergedIds.has(ls.id) && ls.syncState === 'synced')
+                .map((ls) => deleteLocalSubmission(ls.id))
+            )
+          : Promise.resolve(),
+      ]);
+
+      const prevSubs = submissionsRef.current;
+      const previousIds = new Set(prevSubs.map((s) => s.id));
+      const isBaselineEstablishment =
+        isFirstSubmissionsLoad.current &&
+        (cloudDetailed.authoritative || !auth.currentUser);
+
+      if (cloudDetailed.authoritative) {
+        hasCompletedAuthoritativeCloudLoadRef.current = true;
+      }
+
+      if (isFirstSubmissionsLoad.current) {
+        if (cloudDetailed.authoritative || (!auth.currentUser && merged.length > 0)) {
+          isFirstSubmissionsLoad.current = false;
+        }
+      } else if (!isBaselineEstablishment) {
+        const brandNew = merged.filter((s) => !previousIds.has(s.id));
+        if (brandNew.length > 0) {
+          brandNew.forEach((s) => notifyIncomingSubmission(s));
+        }
+      }
+
+      setSubmissions(merged);
+      setLiveSyncMeta({
+        fromCache: !cloudDetailed.authoritative && Boolean(auth.currentUser),
+        authoritative: Boolean(cloudDetailed.authoritative),
+        lastUpdatedAt: new Date().toISOString(),
+      });
+      setSelectedStudent((curr) => {
+        if (!curr) return null;
+        const updated = merged.find((m) => m.id === curr.id);
+        return updated || (cloudDetailed.authoritative ? null : curr);
       });
     } catch (err) {
-      console.warn('Server submissions fetch unavailable, checking local IndexedDB cache:', err);
-      const cached = await getLocalSubmissions(loggedInTeacher);
+      console.warn('Firestore submissions fetch unavailable, checking local IndexedDB cache:', err);
+      const localSessList = await getLocalSessions(loggedInTeacher).catch(() => [] as DiagnosticSession[]);
+      const cached = await getLocalSubmissions(
+        loggedInTeacher,
+        localSessList.map((s) => s.sessionId)
+      );
       if (cached.length > 0) {
         setSubmissions(cached);
       }
+      setLiveSyncMeta((prev) => ({
+        fromCache: true,
+        authoritative: false,
+        lastUpdatedAt: prev.lastUpdatedAt || new Date().toISOString(),
+      }));
     }
   };
 
-  const fetchSessions = async () => {
-    if (!loggedInTeacher) return;
+  const handleManualResync = async () => {
+    if (!loggedInTeacher || isManualSyncing) return;
+    setIsManualSyncing(true);
     try {
-      const url = `/api/sessions?email=${encodeURIComponent(loggedInTeacher)}&role=${teacherSession?.role || 'teacher'}`;
-      const authHeaders = await getTeacherRequestHeaders(teacherSession?.token);
-      const [serverSessions, cachedLocal, cloudSessions] = await Promise.all([
-        fetch(url, { headers: authHeaders })
-          .then(async (res) => (res.ok ? ((await res.json()).sessions as DiagnosticSession[]) || [] : null))
-          .catch(() => null),
+      const loadedSessions = await fetchSessions();
+      await fetchSubmissions(loadedSessions.map((s) => s.sessionId));
+      setLiveSyncMeta((prev) => ({
+        ...prev,
+        lastUpdatedAt: new Date().toISOString(),
+      }));
+    } finally {
+      setIsManualSyncing(false);
+    }
+  };
+
+  const fetchSessions = async (): Promise<DiagnosticSession[]> => {
+    if (!loggedInTeacher) return [];
+    try {
+      const serverFetchPromise = (async () => {
+        try {
+          const headers = await getTeacherRequestHeaders(teacherSessionRef.current?.token);
+          if (!headers['Authorization']) return [] as DiagnosticSession[];
+          const resp = await fetch('/api/sessions', { headers });
+          if (!resp.ok) return [] as DiagnosticSession[];
+          const json = await resp.json().catch(() => ({}));
+          return Array.isArray(json?.sessions) ? (json.sessions as DiagnosticSession[]) : [];
+        } catch {
+          return [] as DiagnosticSession[];
+        }
+      })();
+
+      const [cachedLocal, initialPending, serverSessions] = await Promise.all([
         getLocalSessions(loggedInTeacher).catch(() => [] as DiagnosticSession[]),
-        auth.currentUser ? fetchSessionsFromFirestore().catch(() => [] as DiagnosticSession[]) : Promise.resolve([] as DiagnosticSession[]),
+        getPendingSessionSyncs(loggedInTeacher).catch(() => []),
+        serverFetchPromise,
       ]);
 
-      const mergedMap = new Map<string, DiagnosticSession>();
+      const cachedLocalMap = new Map<string, DiagnosticSession>();
       cachedLocal.forEach((s) => {
         const key = String(s?.sessionId || '').toUpperCase().trim();
-        if (key) mergedMap.set(key, s);
-      });
-      cloudSessions.forEach((s) => {
-        const key = String(s?.sessionId || '').toUpperCase().trim();
-        if (key) mergedMap.set(key, { ...(mergedMap.get(key) || {}), ...s });
+        if (key) cachedLocalMap.set(key, { ...s, sessionId: key });
       });
 
-      const serverKeys = new Set<string>();
-      if (Array.isArray(serverSessions)) {
-        serverSessions.forEach((s) => {
-          const key = String(s?.sessionId || '').toUpperCase().trim();
-          if (key) {
-            serverKeys.add(key);
-            mergedMap.set(key, { ...(mergedMap.get(key) || {}), ...s });
-          }
-        });
+      const serverMap = new Map<string, DiagnosticSession>();
+      serverSessions.forEach((s) => {
+        const key = String(s?.sessionId || '').toUpperCase().trim();
+        if (key) serverMap.set(key, { ...s, sessionId: key });
+      });
+
+      const mergedMap = new Map<string, DiagnosticSession>();
+
+      if (auth.currentUser) {
+        await ensureTeacherProfileOnce(auth.currentUser);
       }
 
-      const mergedSessions = Array.from(mergedMap.values());
-
-      // Re-hydrate fresh containers with local/Firestore sessions missing on server
-      if (Array.isArray(serverSessions)) {
-        const missingSessions = mergedSessions.filter((s) => {
-          const key = String(s?.sessionId || '').toUpperCase().trim();
-          return key && !serverKeys.has(key);
-        });
-        if (missingSessions.length > 0) {
-          const syncHeaders = await getTeacherRequestHeaders(teacherSession?.token, {
-            'Content-Type': 'application/json',
-          });
-          fetch('/api/sync/reconcile', {
-            method: 'POST',
-            headers: syncHeaders,
-            body: JSON.stringify({
-              teacherEmail: loggedInTeacher,
-              role: teacherSession?.role || 'teacher',
-              localSessions: missingSessions,
-            }),
-          }).catch(() => {});
+      // Flush pending session operations when signed in to Firebase
+      if (auth.currentUser && initialPending.length > 0) {
+        for (const item of initialPending) {
+          if (item.action === 'delete') {
+            const delRes = await deleteSessionInFirestore(item.sessionId);
+            if (delRes.ok) {
+              await removePendingSessionSync(item.sessionId);
+              await deleteLocalSession(item.sessionId);
+              mergedMap.delete(item.sessionId.toUpperCase().trim());
+              cachedLocalMap.delete(item.sessionId.toUpperCase().trim());
+            }
+          } else if (item.payload) {
+            const saveRes = await saveSessionToFirestore(item.payload);
+            if (saveRes.ok) {
+              await removePendingSessionSync(item.sessionId);
+              await saveLocalSession(saveRes.session);
+              await mirrorSessionToServerApi(saveRes.session);
+              mergedMap.set(saveRes.session.sessionId.toUpperCase().trim(), saveRes.session);
+            } else if (saveRes.skippedOwnershipMismatch) {
+              await removePendingSessionSync(item.sessionId);
+            } else {
+              await enqueuePendingSessionSync({
+                ...item,
+                attempts: (item.attempts || 0) + 1,
+                lastError: saveRes.error,
+              });
+            }
+          }
         }
       }
 
-      if (mergedSessions.length > 0) {
-        await saveLocalSessions(mergedSessions);
+      const remainingPending = await getPendingSessionSyncs(loggedInTeacher).catch(() => []);
+      const pendingById = new Map(
+        remainingPending.map((p) => [String(p.sessionId || '').toUpperCase().trim(), p] as const)
+      );
+
+      if (auth.currentUser) {
+        const cloudSessions = await fetchSessionsFromFirestore().catch(() => [] as DiagnosticSession[]);
+        const repairRes = await repairUnpublishedSessionsInFirestore(cloudSessions).catch(() => ({
+          sessions: cloudSessions,
+          repairedIds: [] as string[],
+          failedIds: [] as string[],
+        }));
+
+        const syncedToCache: DiagnosticSession[] = [];
+        repairRes.sessions.forEach((s) => {
+          const key = String(s?.sessionId || '').toUpperCase().trim();
+          if (!key || pendingById.has(key)) return;
+          const isFailed = repairRes.failedIds.includes(key);
+          const normalized: DiagnosticSession = {
+            ...s,
+            sessionId: key,
+            syncState: isFailed ? 'cloud_pending' : 'synced',
+            cloudSyncedAt: s.cloudSyncedAt || s.updatedAt || new Date().toISOString(),
+          };
+          mergedMap.set(key, normalized);
+          syncedToCache.push(normalized);
+        });
+
+        if (syncedToCache.length > 0) {
+          await saveLocalSessions(syncedToCache);
+        }
+
+        if (repairRes.repairedIds.length > 0) {
+          const repairedSet = new Set(repairRes.repairedIds);
+          await Promise.all(
+            syncedToCache
+              .filter((s) => repairedSet.has(s.sessionId))
+              .map((s) => mirrorSessionToServerApi(s))
+          );
+          if (!hasShownAutoRepairToastRef.current) {
+            hasShownAutoRepairToastRef.current = true;
+            showToast(
+              `تم فحص وإصلاح ${repairRes.repairedIds.length} جلسة سابقة تلقائياً لتعمل رموزها عند التلاميذ.`
+            );
+          }
+        }
       }
+
+      // Include sessions verified on Express API (e.g., seeded/admin sessions or fallback sessions)
+      serverMap.forEach((srvSess, key) => {
+        const pendingEntry = pendingById.get(key);
+        if (pendingEntry?.action === 'delete') return;
+        if (!mergedMap.has(key) && !pendingEntry) {
+          mergedMap.set(key, {
+            ...srvSess,
+            sessionId: key,
+            syncState: 'synced',
+            cloudSyncedAt: srvSess.updatedAt || srvSess.createdAt || new Date().toISOString(),
+          });
+        }
+      });
+
+      // Handle local-only IndexedDB sessions absent from both Firestore and Express
+      for (const [key, localSess] of cachedLocalMap.entries()) {
+        if (mergedMap.has(key) || pendingById.has(key)) continue;
+        const localOwnerUid = typeof localSess.teacherId === 'string' ? localSess.teacherId.trim() : '';
+        const isForeignLocalOwner =
+          Boolean(localOwnerUid) &&
+          !/^TCH-/i.test(localOwnerUid) &&
+          Boolean(auth.currentUser?.uid) &&
+          localOwnerUid !== auth.currentUser?.uid &&
+          teacherSessionRef.current?.role !== 'admin';
+        if (isForeignLocalOwner) {
+          continue;
+        }
+        if (auth.currentUser && localSess.syncState !== 'cloud_pending') {
+          const autoPubRes = await saveSessionToFirestore(localSess);
+          if (autoPubRes.ok) {
+            await removePendingSessionSync(key);
+            await saveLocalSession(autoPubRes.session);
+            await mirrorSessionToServerApi(autoPubRes.session);
+            mergedMap.set(key, autoPubRes.session);
+            continue;
+          }
+          if (autoPubRes.skippedOwnershipMismatch) {
+            await removePendingSessionSync(key);
+            continue;
+          }
+        }
+        const unpublishedSess: DiagnosticSession = {
+          ...localSess,
+          sessionId: key,
+          syncState: 'cloud_pending',
+        };
+        mergedMap.set(key, unpublishedSess);
+      }
+
+      remainingPending.forEach((p) => {
+        const key = String(p.sessionId || '').toUpperCase().trim();
+        if (!key) return;
+        if (p.action === 'delete') {
+          mergedMap.delete(key);
+        } else if (p.payload) {
+          mergedMap.set(key, { ...p.payload, sessionId: key, syncState: 'cloud_pending' });
+        }
+      });
+
+      const mergedSessions = Array.from(mergedMap.values()).sort((a, b) =>
+        String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+      );
       setSessions(mergedSessions);
+      return mergedSessions;
     } catch (err) {
-      console.warn('Server sessions fetch unavailable, checking local IndexedDB cache:', err);
+      console.warn('Firestore sessions fetch unavailable, checking local IndexedDB cache:', err);
       const cached = await getLocalSessions(loggedInTeacher);
       if (cached.length > 0) {
         setSessions(cached);
       }
+      return cached;
     }
   };
 
@@ -1808,66 +2457,80 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
       return;
     }
     try {
-      const mergedMap = new Map<string, any>();
-      const serverFormIds = new Set<string>();
+      const [localForms, initialPending] = await Promise.all([
+        getLocalForms(teacherSession.email).catch(() => []),
+        getPendingFormSyncs(teacherSession.email).catch(() => []),
+      ]);
 
-      // 1. Always load persisted custom forms from Express backend
-      try {
-        const formHeaders = await getTeacherRequestHeaders(teacherSession?.token);
-        const res = await fetch(`/api/forms?email=${encodeURIComponent(teacherSession.email)}`, {
-          headers: formHeaders,
-        });
-        if (res.ok) {
-          const data = await res.json();
-          if (Array.isArray(data.forms)) {
-            data.forms.forEach((f: any) => {
-              if (f?.formId) {
-                serverFormIds.add(f.formId);
-                mergedMap.set(f.formId, f);
-              }
-            });
+      const mergedMap = new Map<string, any>();
+      localForms.forEach((f) => {
+        if (f?.formId) mergedMap.set(f.formId, f);
+      });
+
+      if (auth.currentUser && initialPending.length > 0) {
+        for (const item of initialPending) {
+          if (item.action === 'delete') {
+            const delRes = await deleteFormInFirestore(item.formId);
+            if (delRes.ok) {
+              await removePendingFormSync(item.formId);
+              await deleteLocalForm(item.formId);
+              mergedMap.delete(item.formId);
+            }
+          } else if (item.action === 'upsert' && item.payload) {
+            const upRes = await saveFormToFirestore(item.payload);
+            if (upRes.ok) {
+              await removePendingFormSync(item.formId);
+              await saveLocalForm(upRes.form);
+              mergedMap.set(upRes.form.formId, upRes.form);
+            } else {
+              await enqueuePendingFormSync({
+                ...item,
+                attempts: (item.attempts || 0) + 1,
+                lastError: upRes.error,
+              });
+            }
           }
         }
-      } catch (apiErr) {
-        console.warn('Backend /api/forms fetch issue:', apiErr);
       }
 
-      // 2. Sync Firestore when signed into Firebase Auth and re-hydrate fresh containers
+      const remainingPending = await getPendingFormSyncs(teacherSession.email).catch(() => []);
+      const pendingById = new Map(remainingPending.map((p) => [p.formId, p] as const));
+
       if (auth.currentUser) {
         try {
           const fsForms = await Promise.race([
             fetchFormsFromFirestore(teacherSession.email),
             new Promise<any[]>((_, reject) =>
-              setTimeout(() => reject(new Error('Firestore forms timeout')), 3000)
+              setTimeout(() => reject(new Error('Firestore forms timeout')), 5000)
             ),
           ]);
-          const missingForms: any[] = [];
+          const syncedToCache: any[] = [];
           fsForms.forEach((fData: any) => {
-            if (fData?.formId) {
-              if (!serverFormIds.has(fData.formId)) {
-                missingForms.push(fData);
-              }
-              mergedMap.set(fData.formId, fData);
-            }
+            if (!fData?.formId) return;
+            if (pendingById.has(fData.formId)) return;
+            const normalized = {
+              ...fData,
+              syncState: 'synced' as const,
+              cloudSyncedAt: fData.cloudSyncedAt || fData.updatedAt || new Date().toISOString(),
+            };
+            mergedMap.set(fData.formId, normalized);
+            syncedToCache.push(normalized);
           });
-          if (missingForms.length > 0) {
-            const syncHeaders = await getTeacherRequestHeaders(teacherSession?.token, {
-              'Content-Type': 'application/json',
-            });
-            fetch('/api/sync/reconcile', {
-              method: 'POST',
-              headers: syncHeaders,
-              body: JSON.stringify({
-                teacherEmail: teacherSession.email,
-                role: teacherSession?.role || 'teacher',
-                localForms: missingForms,
-              }),
-            }).catch(() => {});
+          if (syncedToCache.length > 0) {
+            await saveLocalForms(syncedToCache);
           }
         } catch (fsErr) {
           console.warn('Firestore background forms read skipped:', fsErr);
         }
       }
+
+      remainingPending.forEach((p) => {
+        if (p.action === 'delete') {
+          mergedMap.delete(p.formId);
+        } else if (p.action === 'upsert' && p.payload) {
+          mergedMap.set(p.formId, { ...p.payload, syncState: 'cloud_pending' });
+        }
+      });
 
       OFFICIAL_TEMPLATES.forEach((official) => {
         if (!mergedMap.has(official.formId)) {
@@ -1877,28 +2540,31 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
       setAvailableForms(Array.from(mergedMap.values()));
     } catch (err: any) {
       console.warn('Silent/Transient background forms fetch check:', err);
-      setAvailableForms(OFFICIAL_TEMPLATES);
+      const cached = await getLocalForms(teacherSession.email).catch(() => []);
+      setAvailableForms(cached.length > 0 ? cached : OFFICIAL_TEMPLATES);
     }
   };
 
   const syncPlatformStatsToFirestore = async () => {
-    if (!auth.currentUser) return;
+    // Phase B0.2: Client-side writes to stats/public are strictly disabled until a verified
+    // server-side cloud aggregation source exists.
+    return;
+  };
+
+  const fetchAdminOverview = async () => {
+    if (teacherSession?.role !== 'admin') return;
     try {
-      const response = await fetch('/api/public/stats');
+      const headers = await getTeacherRequestHeaders(teacherSession?.token);
+      const response = await fetch('/api/admin/overview', { headers });
       if (response.ok) {
-        const statsData = await response.json();
-        const statsDocRef = doc(db, 'stats', 'public');
-        await setDoc(statsDocRef, {
-          teachersCount: statsData.teachersCount || 12,
-          schoolsCount: statsData.schoolsCount || 8,
-          sessionsCount: statsData.sessionsCount || 24,
-          submissionsCount: statsData.submissionsCount || 156,
-          studentsCount: statsData.studentsCount || 142,
-          updatedAt: new Date().toISOString()
-        });
+        const data = await response.json();
+        setAdminOverview(data);
+      } else {
+        setAdminOverview(null);
       }
     } catch (err) {
-      console.warn("Silent background SaaS stats sync to Firestore skipped:", err);
+      console.warn('Silent/Transient admin overview fetch check:', err);
+      setAdminOverview(null);
     }
   };
 
@@ -1962,16 +2628,117 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
     }
   };
 
+  const fetchContactMessages = async () => {
+    if (teacherSession?.role !== 'admin') return;
+    setIsLoadingContactMessages(true);
+    try {
+      const headers = await getTeacherRequestHeaders(teacherSession?.token);
+      const response = await fetch('/api/contact', { headers });
+      if (response.ok) {
+        const data = await response.json();
+        setContactMessages(Array.isArray(data.contactMessages) ? data.contactMessages : []);
+      }
+    } catch (err) {
+      console.error('Error fetching contact messages:', err);
+    } finally {
+      setIsLoadingContactMessages(false);
+    }
+  };
+
+  const handleUpdateContactStatus = async (msgId: string, status: 'new' | 'read' | 'archived') => {
+    try {
+      const headers = await getTeacherRequestHeaders(teacherSession?.token, {
+        'Content-Type': 'application/json',
+      });
+      const response = await fetch(`/api/contact/${encodeURIComponent(msgId)}`, {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify({ status }),
+      });
+      if (response.ok) {
+        setContactMessages((prev) => prev.map((m) => (m.id === msgId ? { ...m, status } : m)));
+        showToast('تم تحديث حالة رسالة التواصل.');
+      } else {
+        const errData = await response.json().catch(() => ({}));
+        showToast(errData.error || 'تعذر تحديث حالة الرسالة.');
+      }
+    } catch {
+      showToast('حدث خطأ فني أثناء تحديث حالة الرسالة.');
+    }
+  };
+
+  const handleDeleteContactMessage = async (msgId: string) => {
+    try {
+      const headers = await getTeacherRequestHeaders(teacherSession?.token);
+      const response = await fetch(`/api/contact/${encodeURIComponent(msgId)}`, {
+        method: 'DELETE',
+        headers,
+      });
+      if (response.ok) {
+        setContactMessages((prev) => prev.filter((m) => m.id !== msgId));
+        showToast('تم حذف رسالة التواصل.');
+      } else {
+        const errData = await response.json().catch(() => ({}));
+        showToast(errData.error || 'تعذر حذف الرسالة.');
+      }
+    } catch {
+      showToast('حدث خطأ فني أثناء حذف الرسالة.');
+    }
+  };
+
+  const runLiveSystemDiagnostics = async () => {
+    setSystemDiagnostics((prev) => ({ ...prev, checking: true, error: null }));
+    const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    try {
+      const res = await fetch('/api/health');
+      const endedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const latencyMs = Math.max(1, Math.round(endedAt - startedAt));
+      const data = await res.json().catch(() => ({}));
+      setSystemDiagnostics({
+        checking: false,
+        ok: Boolean(res.ok && data.ok),
+        latencyMs,
+        uptimeSeconds: typeof data.uptimeSeconds === 'number' ? data.uptimeSeconds : null,
+        geminiConfigured: typeof data.geminiConfigured === 'boolean' ? data.geminiConfigured : null,
+        firebaseConfigured: typeof data.firebaseConfigured === 'boolean' ? data.firebaseConfigured : null,
+        authActive: Boolean(auth.currentUser && !auth.currentUser.isAnonymous),
+        checkedAt: new Date().toISOString(),
+        error: res.ok ? null : 'استجابة الخادم غير طبيعية.',
+      });
+    } catch (err: any) {
+      setSystemDiagnostics((prev) => ({
+        ...prev,
+        checking: false,
+        ok: false,
+        latencyMs: null,
+        authActive: Boolean(auth.currentUser && !auth.currentUser.isAnonymous),
+        checkedAt: new Date().toISOString(),
+        error: err?.message || 'تعذر الوصول إلى نقطة الفحص /api/health.',
+      }));
+    }
+  };
+
+  useEffect(() => {
+    isFirstSubmissionsLoad.current = true;
+    hasCompletedAuthoritativeCloudLoadRef.current = false;
+  }, [loggedInTeacher]);
+
   useEffect(() => {
     if (loggedInTeacher) {
-      fetchSubmissions();
-      fetchSessions();
-      fetchAvailableForms();
-      syncPlatformStatsToFirestore();
       if (teacherSession?.role === 'admin') {
+        // Phase B0: Admin dashboard does NOT fetch all private sessions or student submissions.
         fetchTeachersList();
+        fetchAdminOverview();
         fetchUserReports();
+        fetchContactMessages();
+        runLiveSystemDiagnostics();
+        return;
       }
+
+      fetchSessions().then((loadedSessions) => {
+        fetchSubmissions(loadedSessions.map((s) => s.sessionId));
+      });
+      fetchAvailableForms();
 
       // Real-time Server-Sent Events (SSE) stream over authenticated fetch (zero tokens in URL)
       const sseAbort = new AbortController();
@@ -1991,16 +2758,28 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
               notifyIncomingSubmission(sub);
               return [sub, ...prev];
             });
+            setLiveSyncMeta((prev) => ({
+              ...prev,
+              lastUpdatedAt: new Date().toISOString(),
+            }));
           } else if (eventType === 'submission:updated') {
             const sub: StudentSubmission | undefined = payload?.submission;
             if (!sub || !sub.id) return;
             saveLocalSubmission(sub);
             setSubmissions((prev) => prev.map((x) => (x.id === sub.id ? sub : x)));
             setSelectedStudent((curr) => (curr?.id === sub.id ? sub : curr));
+            setLiveSyncMeta((prev) => ({
+              ...prev,
+              lastUpdatedAt: new Date().toISOString(),
+            }));
           } else if (eventType === 'submission:deleted') {
             if (!payload?.submissionId) return;
             deleteLocalSubmission(payload.submissionId);
             setSubmissions((prev) => prev.filter((x) => x.id !== payload.submissionId));
+            setLiveSyncMeta((prev) => ({
+              ...prev,
+              lastUpdatedAt: new Date().toISOString(),
+            }));
           } else if (eventType === 'session:created') {
             const sess: DiagnosticSession | undefined = payload?.session;
             if (!sess?.sessionId) return;
@@ -2010,6 +2789,10 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
               saveLocalSessions(next);
               return next;
             });
+            setLiveSyncMeta((prev) => ({
+              ...prev,
+              lastUpdatedAt: new Date().toISOString(),
+            }));
           } else if (eventType === 'notification:created') {
             const notif: PedagogicalNotification | undefined = payload?.notification;
             if (!notif?.id) return;
@@ -2074,35 +2857,12 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
       };
       startAuthenticatedSse();
 
-      // Live Firestore onSnapshot listener when signed in with Google
-      let unsubFirestore = () => {};
-      if (auth.currentUser) {
-        unsubFirestore = subscribeTeacherSubmissionsFirestore((cloudItems) => {
-          if (cloudItems.length === 0) return;
-          setSubmissions((prev) => {
-            const existingMap = new Map<string, StudentSubmission>(prev.map((s) => [s.id, s]));
-            let changed = false;
-            cloudItems.forEach((ci) => {
-              if (!existingMap.has(ci.id)) {
-                existingMap.set(ci.id, ci);
-                changed = true;
-              }
-            });
-            if (!changed) return prev;
-            const merged = Array.from(existingMap.values()).sort(
-              (a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime()
-            );
-            saveLocalSubmissions(merged);
-            return merged;
-          });
-        });
-      }
-
       // Backup reconciliation polling every 25 seconds when visible
       const intervalId = setInterval(() => {
         if (document.visibilityState === 'visible') {
-          fetchSubmissions();
-          fetchSessions();
+          fetchSessions().then((loadedSessions) => {
+            fetchSubmissions(loadedSessions.map((s) => s.sessionId));
+          });
           fetchAvailableForms();
         }
       }, 25000);
@@ -2128,10 +2888,119 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
       return () => {
         clearInterval(intervalId);
         sseAbort.abort();
-        unsubFirestore();
       };
     }
-  }, [loggedInTeacher, teacherSession?.role, teacherSession?.token]);
+  }, [loggedInTeacher, firebaseTeacherUid, teacherSession?.role, teacherSession?.token]);
+
+  // Live Firestore onSnapshot listener scoped across teacherId + owned synced sessionIds (catches student-created submissions)
+  const sessionsKeyForSubListener = Array.from(
+    new Set(
+      sessions
+        .filter((s) => s.syncState === 'synced' && s.sessionId)
+        .map((s) => String(s.sessionId).toUpperCase().trim())
+        .filter(Boolean)
+    )
+  )
+    .sort()
+    .join(',');
+  useEffect(() => {
+    if (!loggedInTeacher || !firebaseTeacherUid) return;
+    const sessionIds = sessionsKeyForSubListener ? sessionsKeyForSubListener.split(',') : [];
+    const unsubFirestore = subscribeTeacherSubmissionsFirestore(
+      async (cloudItems, meta) => {
+        if (meta && !meta.isCompleteSnapshot) return;
+        const isAuthoritativeCloud = Boolean(
+          meta?.isCompleteSnapshot && !meta?.fromCache && meta?.authoritative !== false
+        );
+        const [pendingSyncs, latestLocal] = await Promise.all([
+          getPendingSubmissionSyncs(loggedInTeacher).catch(() => []),
+          getLocalSubmissions(loggedInTeacher, sessionIds).catch(() => []),
+        ]);
+        const merged = mergeSubmissionsPreferringPending(cloudItems, latestLocal, pendingSyncs, {
+          pruneMissingSyncedFromCloud: isAuthoritativeCloud,
+        });
+        const mergedIds = new Set(merged.map((m) => m.id));
+        await Promise.all([
+          merged.length > 0 ? saveLocalSubmissions(merged) : Promise.resolve(),
+          isAuthoritativeCloud
+            ? Promise.all(
+                latestLocal
+                  .filter((ls) => ls.id && !mergedIds.has(ls.id) && ls.syncState === 'synced')
+                  .map((ls) => deleteLocalSubmission(ls.id))
+              )
+            : Promise.resolve(),
+        ]);
+
+        const prevIds = new Set(submissionsRef.current.map((s) => s.id));
+        if (!isFirstSubmissionsLoad.current) {
+          merged.forEach((item) => {
+            if (!prevIds.has(item.id)) {
+              notifyIncomingSubmission(item);
+            }
+          });
+        } else if (isAuthoritativeCloud || merged.length > 0) {
+          isFirstSubmissionsLoad.current = false;
+        }
+        if (isAuthoritativeCloud) {
+          hasCompletedAuthoritativeCloudLoadRef.current = true;
+        }
+        setSubmissions(merged);
+        setLiveSyncMeta({
+          fromCache: Boolean(meta?.fromCache),
+          authoritative: isAuthoritativeCloud,
+          lastUpdatedAt: new Date().toISOString(),
+        });
+        setSelectedStudent((curr) => {
+          if (!curr) return null;
+          const updated = merged.find((m) => m.id === curr.id);
+          return updated || (isAuthoritativeCloud ? null : curr);
+        });
+      },
+      { sessionIds }
+    );
+    return () => unsubFirestore();
+  }, [loggedInTeacher, firebaseTeacherUid, teacherSession?.role, sessionsKeyForSubListener]);
+
+  // Subscribe or load Firestore violationEvents only once Firebase teacher profile is ready and session is synced
+  useEffect(() => {
+    if (!teacherSession || teacherSession.token === 'demo-token' || !firebaseTeacherUid) {
+      setSessionViolationEvents([]);
+      return;
+    }
+
+    if (selectedSessionId !== 'all') {
+      const targetSession = sessions.find(
+        (s) => String(s.sessionId || '').toUpperCase().trim() === String(selectedSessionId || '').toUpperCase().trim()
+      );
+      if (targetSession?.syncState === 'cloud_pending') {
+        setSessionViolationEvents([]);
+        return;
+      }
+      const unsub = subscribeSessionViolationEventsFirestore(
+        selectedSessionId,
+        (events) => setSessionViolationEvents(events),
+        () => {}
+      );
+      return () => unsub();
+    }
+
+    if (teacherActiveTab === 'monitoring' && monitoringSubTab === 'proctoring' && sessions.length > 0) {
+      let cancelled = false;
+      const syncedSessions = sessions.filter((s) => s.syncState === 'synced' && s.sessionId);
+      Promise.all(
+        syncedSessions.slice(0, 20).map((s) =>
+          fetchSessionViolationEventsFromFirestore(s.sessionId).catch(() => [])
+        )
+      ).then((lists) => {
+        if (!cancelled) {
+          setSessionViolationEvents(lists.flat());
+        }
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+  }, [selectedSessionId, teacherSession?.token, firebaseTeacherUid, teacherActiveTab, monitoringSubTab, sessionsKeyForSubListener, sessions]);
 
   // Refresh Firebase ID token cleanly when Firebase user is signed in without an active session token
   useEffect(() => {
@@ -2234,7 +3103,19 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
   // Listen to Firebase Authentication State changes to maintain active persistence
   useEffect(() => {
     const unsubscribe = auth.onAuthStateChanged(async (user) => {
-      if (user && !user.isAnonymous && user.emailVerified && !teacherSession) {
+      if (!user || user.isAnonymous || !user.emailVerified) {
+        ensuredTeacherProfileUidRef.current = null;
+        clearTeacherProfileCache();
+        setFirebaseTeacherUid(null);
+        return;
+      }
+      const ready = await ensureTeacherProfileOnce(user);
+      if (ready) {
+        setFirebaseTeacherUid(user.uid);
+      } else {
+        setFirebaseTeacherUid(null);
+      }
+      if (!teacherSessionRef.current) {
         const lowerEmail = user.email ? user.email.toLowerCase().trim() : '';
         if (lowerEmail) {
           try {
@@ -2295,7 +3176,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
       }
     });
     return () => unsubscribe();
-  }, [teacherSession]);
+  }, []);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -2444,14 +3325,17 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
   };
 
   const handleLogout = () => {
+    ensuredTeacherProfileUidRef.current = null;
+    clearTeacherProfileCache();
+    setFirebaseTeacherUid(null);
+    localStorage.removeItem('philoscan_teacher_session');
+    localStorage.removeItem('philoscan_teacher_email');
+    setTeacherSession(null);
     try {
       auth.signOut();
     } catch (e) {
       console.error('Error signing out from Firebase Auth:', e);
     }
-    localStorage.removeItem('philoscan_teacher_session');
-    localStorage.removeItem('philoscan_teacher_email');
-    setTeacherSession(null);
     setSelectedStudent(null);
     setSubmissions([]);
     setSessions([]);
@@ -2474,30 +3358,109 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
     if (!loggedInTeacher || !teacherSession?.teacherId) return;
     setActionLoading(true);
     try {
-      const selectedForm = availableForms.find((f: any) => f.formId === newSessionForm.formId);
-      const payload = {
-        ...newSessionForm,
-        questions: selectedForm?.questions,
+      const binding = resolveSessionFormBinding({
+        formId: newSessionForm.formId,
+        formTitle: newSessionForm.formTitle,
+        availableForms,
+        supervisedMode: DEFAULT_SUPERVISED_MODE,
+        sanitizeQuestions: sanitizeQuestionsForFirestore,
+      });
+      if (!binding.ok) {
+        showToast(binding.error, 'error');
+        setActionLoading(false);
+        return;
+      }
+
+      const sanitizedQuestions = binding.questions;
+      const res = await createSessionInFirestore({
+        institution: newSessionForm.institution,
+        province: newSessionForm.province,
+        level: newSessionForm.level,
+        stream: newSessionForm.stream,
+        classNumber: newSessionForm.classNumber,
+        title: newSessionForm.title,
+        formId: binding.formId,
+        formTitle: binding.formTitle,
+        questions: sanitizedQuestions,
+        supervisedMode: binding.supervisedMode,
         teacherEmail: loggedInTeacher,
-        teacherId: teacherSession.teacherId
-      };
-      const sessionHeaders = await getTeacherRequestHeaders(teacherSession?.token, {
+        teacherId: auth.currentUser?.uid || teacherSession.teacherId,
+      });
+
+      const mirrorHeaders = await getTeacherRequestHeaders((teacherSession as any)?.token, {
         'Content-Type': 'application/json',
-      });
-      const response = await fetch('/api/sessions', {
-        method: 'POST',
-        headers: sessionHeaders,
-        body: JSON.stringify(payload)
-      });
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data.error || 'فشلت عملية إنشاء الجلسة.');
+      }).catch(() => ({} as Record<string, string>));
+
+      if (res.ok) {
+        if (mirrorHeaders['Authorization']) {
+          await mirrorSessionToServerApi(res.session);
+        }
+        await saveLocalSession(res.session);
+        setCreatedSession(res.session);
+        showToast('تم بناء الجلسة التشخيصية في Firestore بنجاح! وزّع الرمز أو الرابط على التلاميذ.');
+      } else {
+        let serverFallbackSession: DiagnosticSession | null = null;
+        if (mirrorHeaders['Authorization']) {
+          try {
+            const serverResp = await fetch('/api/sessions', {
+              method: 'POST',
+              headers: mirrorHeaders,
+              body: JSON.stringify({
+                sessionId: res.session.sessionId,
+                ownerRef: '',
+                institution: newSessionForm.institution,
+                province: newSessionForm.province,
+                level: newSessionForm.level,
+                stream: newSessionForm.stream,
+                classNumber: newSessionForm.classNumber,
+                title: newSessionForm.title,
+                formId: binding.formId,
+                formTitle: binding.formTitle,
+                questions: sanitizedQuestions,
+                supervisedMode: binding.supervisedMode,
+                isFrozen: false,
+                isActive: true,
+              }),
+            });
+            const serverJson = await serverResp.json().catch(() => ({}));
+            if (serverResp.ok && serverJson?.session) {
+              serverFallbackSession = {
+                ...serverJson.session,
+                syncState: 'synced',
+              };
+            }
+          } catch {
+            // Fall through to cloud_pending local queue
+          }
+        }
+
+        if (serverFallbackSession) {
+          await saveLocalSession(serverFallbackSession);
+          setCreatedSession(serverFallbackSession);
+          showToast('تم بناء الجلسة التشخيصية عبر الخادم بنجاح! يمكنك مشاركة الرمز أو الرابط فوراً.');
+        } else {
+          const pendingSession: DiagnosticSession = {
+            ...res.session,
+            syncState: 'cloud_pending',
+          };
+          await saveLocalSession(pendingSession);
+          await enqueuePendingSessionSync({
+            sessionId: pendingSession.sessionId,
+            action: 'create',
+            teacherEmail: loggedInTeacher,
+            payload: pendingSession,
+            queuedAt: new Date().toISOString(),
+            attempts: 1,
+            lastError: res.error,
+          });
+          setCreatedSession(pendingSession);
+          showToast(
+            'تعذر تثبيت الجلسة في السحابة أو الخادم؛ تم حفظها محلياً بانتظار المزامنة (cloud_pending).',
+            'error'
+          );
+        }
       }
-      showToast('تم بناء الجلسة التشخيصية بنجاح! وزّع الرمز أو الرابط على التلاميذ.');
-      setCreatedSession(data.session);
-      if (data.session) {
-        syncSessionToFirestore(data.session);
-      }
+
       setNewSessionForm({
         institution: teacherSession.school || '',
         province: teacherSession.province || '',
@@ -2508,7 +3471,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
         formId: 'official-perceptions',
         formTitle: 'تشخيص التصورات حول الفلسفة'
       });
-      fetchSessions();
+      await fetchSessions();
     } catch (err: any) {
       showToast(err.message || 'حدث خطأ غير متوقع أثناء تكوين الجلسة.', 'error');
     } finally {
@@ -2551,21 +3514,45 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
     e.preventDefault();
     if (!weightsSession) return;
     setSavingWeights(true);
+    const nowIso = new Date().toISOString();
     try {
-      const weightsHeaders = await getTeacherRequestHeaders(teacherSession?.token, {
-        'Content-Type': 'application/json',
-      });
-      const response = await fetch(`/api/sessions/${weightsSession.sessionId}/update-weights`, {
-        method: 'POST',
-        headers: weightsHeaders,
-        body: JSON.stringify({ customWeights: weightsForm })
-      });
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data.error || 'فشلت عملية حفظ الأوزان.');
+      const res = await updateSessionWeightsInFirestore(weightsSession.sessionId, weightsForm);
+      if (res.ok) {
+        const updatedSession: DiagnosticSession = {
+          ...weightsSession,
+          customWeights: weightsForm,
+          updatedAt: nowIso,
+          syncState: 'synced',
+          cloudSyncedAt: nowIso,
+        };
+        await saveLocalSession(updatedSession);
+        setSessions((prev) =>
+          prev.map((s) => (s.sessionId === weightsSession.sessionId ? updatedSession : s))
+        );
+        showToast('تم تحديث أوزان خطورة المخالفات في Firestore بنجاح!');
+      } else {
+        const pendingSession: DiagnosticSession = {
+          ...weightsSession,
+          customWeights: weightsForm,
+          updatedAt: nowIso,
+          syncState: 'cloud_pending',
+          localUpdatedAt: nowIso,
+        };
+        await saveLocalSession(pendingSession);
+        await enqueuePendingSessionSync({
+          sessionId: weightsSession.sessionId,
+          action: 'update',
+          teacherEmail: loggedInTeacher,
+          payload: pendingSession,
+          queuedAt: nowIso,
+          attempts: 1,
+          lastError: res.error,
+        });
+        setSessions((prev) =>
+          prev.map((s) => (s.sessionId === weightsSession.sessionId ? pendingSession : s))
+        );
+        showToast('تعذر حفظ الأوزان في Firestore؛ تم الحفظ محلياً بانتظار المزامنة (cloud_pending).', 'error');
       }
-      showToast('تم تحديث أوزان خطورة المخالفات بنجاح! سينعكس ذلك فوراً على مؤشر النزاهة الاسترشادي.');
-      setSessions(prev => prev.map(s => s.sessionId === weightsSession.sessionId ? { ...s, customWeights: weightsForm } : s));
       setShowWeightsModal(false);
       setWeightsSession(null);
     } catch (err: any) {
@@ -2589,15 +3576,50 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
           email: loggedInTeacher,
           role: teacherSession?.role,
           ...(currentSub ? { submission: currentSub } : {}),
-        })
+        }),
       });
       const data = await response.json();
       if (!response.ok) {
         throw new Error(data.error || 'عذراً، فشل تواصل الخادم مع خدمة Gemini API.');
       }
-      setSubmissions(prev => prev.map(sub => sub.id === studentId ? data.submission : sub));
-      setSelectedStudent(data.submission);
-      saveLocalSubmission(data.submission);
+
+      const nowIso = new Date().toISOString();
+      const analyzedSubmission: StudentSubmission = {
+        ...data.submission,
+        localUpdatedAt: nowIso,
+      };
+
+      const saveRes = await saveSubmissionToFirestore(analyzedSubmission);
+      if (saveRes.ok) {
+        await removePendingSubmissionSync(studentId);
+        await saveLocalSubmission(saveRes.submission);
+        setSubmissions((prev) => prev.map((sub) => (sub.id === studentId ? saveRes.submission : sub)));
+        setSelectedStudent(saveRes.submission);
+        showToast('تم تحديث التحليل البيداغوجي الموقّع عبر HTTPS وحفظه في Firestore.');
+      } else {
+        const pendingSub: StudentSubmission = {
+          ...saveRes.submission,
+          syncState: 'cloud_pending',
+          localUpdatedAt: nowIso,
+        };
+        await saveLocalSubmission(pendingSub);
+        await enqueuePendingSubmissionSync({
+          submissionId: studentId,
+          action: 'upsert',
+          teacherEmail: loggedInTeacher || '',
+          payload: pendingSub,
+          queuedAt: nowIso,
+          attempts: 1,
+          lastError: saveRes.error,
+        });
+        setSubmissions((prev) => prev.map((sub) => (sub.id === studentId ? pendingSub : sub)));
+        setSelectedStudent(pendingSub);
+        showToast(
+          'تم تحديث التحليل عبر Gemini، وحُفظ محلياً بانتظار المزامنة مع Firestore (cloud_pending).',
+          'error'
+        );
+      }
+
       if (data?.signatureIntegrity) {
         setStudentVerificationMap((prev) => ({
           ...prev,
@@ -2611,7 +3633,6 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
           },
         }));
       }
-      showToast('تم تحديث التحليل البيداغوجي الموقّع عبر HTTPS وتوليد 3 توصيات ذكية عبر Gemini.');
     } catch (err: any) {
       showToast(err.message || 'حدث خطأ في الاتصال بخدمة الذكاء الاصطناعي.', 'error');
     } finally {
@@ -2654,29 +3675,48 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
   const handleSaveLimitedEdit = async (studentId: string) => {
     setActionLoading(true);
     try {
-      const editHeaders = await getTeacherRequestHeaders(teacherSession?.token, {
-        'Content-Type': 'application/json',
-      });
-      const response = await fetch(`/api/submissions/${studentId}`, {
-        method: 'PUT',
-        headers: editHeaders,
-        body: JSON.stringify({
-          teacherNotes: editNotes,
-          overriddenClassification: editOverrideClass === 'unselected' ? null : editOverrideClass,
-          role: teacherSession?.role,
-          email: loggedInTeacher
-        })
-      });
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data.error || 'عذراً، فشل تعديل معطيات التلميذ.');
-      }
+      const existingSub = submissions.find((sub) => sub.id === studentId) || selectedStudent;
+      if (!existingSub) return;
 
-      setSubmissions(prev => prev.map(sub => sub.id === studentId ? data.submission : sub));
-      setSelectedStudent(data.submission);
-      saveLocalSubmission(data.submission);
-      syncSubmissionToFirestore(data.submission);
-      showToast('تم حفظ تعديلات التلميذ وملاحظاته بنجاح في النظام التقني.');
+      const nowIso = new Date().toISOString();
+      const updatedSub: StudentSubmission = {
+        ...existingSub,
+        teacherNotes: editNotes,
+        overriddenClassification:
+          editOverrideClass === 'unselected' ? undefined : (editOverrideClass as ThinkingStyle),
+        localUpdatedAt: nowIso,
+      };
+
+      const saveRes = await saveSubmissionToFirestore(updatedSub);
+      if (saveRes.ok) {
+        await removePendingSubmissionSync(studentId);
+        await saveLocalSubmission(saveRes.submission);
+        setSubmissions((prev) => prev.map((sub) => (sub.id === studentId ? saveRes.submission : sub)));
+        setSelectedStudent(saveRes.submission);
+        showToast('تم حفظ تعديلات التلميذ وملاحظاته بنجاح في Firestore.');
+      } else {
+        const pendingSub: StudentSubmission = {
+          ...saveRes.submission,
+          syncState: 'cloud_pending',
+          localUpdatedAt: nowIso,
+        };
+        await saveLocalSubmission(pendingSub);
+        await enqueuePendingSubmissionSync({
+          submissionId: studentId,
+          action: 'upsert',
+          teacherEmail: loggedInTeacher || '',
+          payload: pendingSub,
+          queuedAt: nowIso,
+          attempts: 1,
+          lastError: saveRes.error,
+        });
+        setSubmissions((prev) => prev.map((sub) => (sub.id === studentId ? pendingSub : sub)));
+        setSelectedStudent(pendingSub);
+        showToast(
+          'تعذر التحديث السحابي حالياً؛ تم حفظ التعديلات محلياً بانتظار المزامنة (cloud_pending).',
+          'error'
+        );
+      }
     } catch (err: any) {
       showToast(err.message || 'حدث خطأ غير متوقع أثناء الحفظ.', 'error');
     } finally {
@@ -2686,34 +3726,51 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
 
   const handleOverrideClassificationDirect = async (studentId: string, newOverrideCls: ThinkingStyle) => {
     try {
-      const existingSub = submissions.find(sub => sub.id === studentId);
+      const existingSub = submissions.find((sub) => sub.id === studentId);
       if (!existingSub) return;
 
-      const overrideHeaders = await getTeacherRequestHeaders(teacherSession?.token, {
-        'Content-Type': 'application/json',
-      });
-      const response = await fetch(`/api/submissions/${studentId}`, {
-        method: 'PUT',
-        headers: overrideHeaders,
-        body: JSON.stringify({
-          teacherNotes: existingSub.teacherNotes || '',
-          overriddenClassification: newOverrideCls,
-          role: teacherSession?.role,
-          email: loggedInTeacher
-        })
-      });
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data.error || 'عذراً، فشل تعديل معطيات التلميذ.');
-      }
+      const nowIso = new Date().toISOString();
+      const updatedSub: StudentSubmission = {
+        ...existingSub,
+        teacherNotes: existingSub.teacherNotes || '',
+        overriddenClassification: newOverrideCls,
+        localUpdatedAt: nowIso,
+      };
 
-      setSubmissions(prev => prev.map(sub => sub.id === studentId ? data.submission : sub));
-      if (selectedStudent?.id === studentId) {
-        setSelectedStudent(data.submission);
+      const saveRes = await saveSubmissionToFirestore(updatedSub);
+      if (saveRes.ok) {
+        await removePendingSubmissionSync(studentId);
+        await saveLocalSubmission(saveRes.submission);
+        setSubmissions((prev) => prev.map((sub) => (sub.id === studentId ? saveRes.submission : sub)));
+        if (selectedStudent?.id === studentId) {
+          setSelectedStudent(saveRes.submission);
+        }
+        showToast(`تم تكييف مؤشر التفكير وتوجيه معطيات التلميذ ${existingSub.studentName} بنجاح إلى: ${newOverrideCls}`);
+      } else {
+        const pendingSub: StudentSubmission = {
+          ...saveRes.submission,
+          syncState: 'cloud_pending',
+          localUpdatedAt: nowIso,
+        };
+        await saveLocalSubmission(pendingSub);
+        await enqueuePendingSubmissionSync({
+          submissionId: studentId,
+          action: 'upsert',
+          teacherEmail: loggedInTeacher || '',
+          payload: pendingSub,
+          queuedAt: nowIso,
+          attempts: 1,
+          lastError: saveRes.error,
+        });
+        setSubmissions((prev) => prev.map((sub) => (sub.id === studentId ? pendingSub : sub)));
+        if (selectedStudent?.id === studentId) {
+          setSelectedStudent(pendingSub);
+        }
+        showToast(
+          'تعذر حفظ التكييف السحابي؛ تم الحفظ محلياً بانتظار المزامنة (cloud_pending).',
+          'error'
+        );
       }
-      saveLocalSubmission(data.submission);
-      syncSubmissionToFirestore(data.submission);
-      showToast(`تم تكييف مؤشر التفكير وتوجيه معطيات التلميذ ${existingSub.studentName} بنجاح إلى: ${newOverrideCls}`);
     } catch (err: any) {
       showToast(err.message || 'حدث خطأ غير متوقع أثناء الحفظ.', 'error');
     }
@@ -2727,25 +3784,34 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
         setConfirmDialog(null);
         setActionLoading(true);
         try {
-          const delHeaders = await getTeacherRequestHeaders(teacherSession?.token);
-          const response = await fetch(`/api/submissions/${studentId}?role=${teacherSession?.role || 'teacher'}&email=${encodeURIComponent(loggedInTeacher || '')}`, {
-            method: 'DELETE',
-            headers: delHeaders,
-          });
-          if (response.ok) {
-            setSubmissions(prev => prev.filter(sub => sub.id !== studentId));
-            deleteLocalSubmission(studentId);
-            setSelectedStudent(null);
-            showToast('تم حذف ملف تشخيص التلميذ وكافة معطياته نهائياً.');
+          const delRes = await deleteSubmissionInFirestore(studentId);
+          setSubmissions((prev) => prev.filter((sub) => sub.id !== studentId));
+          await deleteLocalSubmission(studentId);
+          setSelectedStudent(null);
+
+          if (delRes.ok) {
+            await removePendingSubmissionSync(studentId);
+            showToast('تم حذف ملف تشخيص التلميذ وكافة معطياته نهائياً من Firestore.');
           } else {
-            throw new Error('فشل حذف الملف.');
+            await enqueuePendingSubmissionSync({
+              submissionId: studentId,
+              action: 'delete',
+              teacherEmail: loggedInTeacher || '',
+              queuedAt: new Date().toISOString(),
+              attempts: 1,
+              lastError: delRes.error,
+            });
+            showToast(
+              'تعذر الحذف السحابي حالياً؛ تمت إزالة الملف محلياً وجدولة الحذف السحابي (cloud_pending).',
+              'error'
+            );
           }
         } catch (err: any) {
           showToast(err.message || 'حدث خطأ أثناء الحذف.', 'error');
         } finally {
           setActionLoading(false);
         }
-      }
+      },
     });
   };
 
@@ -2833,18 +3899,30 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
       onConfirm: async () => {
         setConfirmDialog(null);
         setActionLoading(true);
+        const nowIso = new Date().toISOString();
+        if (String(selectedSessionId || '').toUpperCase().trim() === String(sessionId || '').toUpperCase().trim()) {
+          setSelectedSessionId('all');
+          setSessionViolationEvents([]);
+        }
         try {
-          const delHeaders = await getTeacherRequestHeaders(teacherSession?.token);
-          const response = await fetch(`/api/sessions/${sessionId}?role=admin`, {
-            method: 'DELETE',
-            headers: delHeaders,
-          });
-          if (response.ok) {
-            showToast('تم مسح الجلسة التشخيصية بكامل سجلاتها.');
-            fetchSessions();
+          const delRes = await deleteSessionInFirestore(sessionId);
+          await deleteLocalSession(sessionId);
+
+          if (delRes.ok) {
+            await removePendingSessionSync(sessionId);
+            showToast('تم مسح الجلسة التشخيصية بكامل سجلاتها من Firestore.');
+            await fetchSessions();
           } else {
-            const d = await response.json();
-            throw new Error(d.error || 'فشل حذف الجلسة.');
+            await enqueuePendingSessionSync({
+              sessionId,
+              action: 'delete',
+              teacherEmail: loggedInTeacher,
+              queuedAt: nowIso,
+              attempts: 1,
+              lastError: delRes.error,
+            });
+            setSessions((prev) => prev.filter((s) => s.sessionId !== sessionId));
+            showToast('تعذر الحذف السحابي حالياً؛ تمت إزالة الجلسة محلياً بانتظار المزامنة (cloud_pending).', 'error');
           }
         } catch (err: any) {
           showToast(err.message || 'حدث خطأ.', 'error');
@@ -2860,12 +3938,52 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
     setSelectedStudent(student);
     setEditNotes(student.teacherNotes || '');
     setEditOverrideClass(student.overriddenClassification || 'unselected');
+    const sid = student.sessionId || student.session_id;
+    if (sid && teacherSession && teacherSession.token !== 'demo-token') {
+      fetchSessionViolationEventsFromFirestore(sid)
+        .then((events) => {
+          if (events.length === 0) return;
+          setSessionViolationEvents((prev) => {
+            const byKey = new Map<string, ViolationEventRecord>();
+            prev.forEach((ev) => byKey.set(`${ev.sessionId}::${ev.eventId || ev.seq}`, ev));
+            events.forEach((ev) => byKey.set(`${ev.sessionId}::${ev.eventId || ev.seq}`, ev));
+            return Array.from(byKey.values());
+          });
+        })
+        .catch(() => {});
+    }
   };
 
-  // Filter submissions by session first
+  const openIntegrityProfileModal = (profile: StudentIntegrityProfile) => {
+    setSelectedProctorStudentHistory({
+      studentName: profile.studentName,
+      studentAuthUid: profile.studentAuthUid,
+      sessionId: profile.sessionId,
+      reliabilityIndex: profile.reliabilityIndex,
+      reviewStatus: profile.reviewStatus,
+      totalEvents: profile.totalEvents,
+      blockedPasteCount: profile.blockedPasteCount,
+      focusLeaveCount: profile.focusLeaveCount,
+      timeline: profile.timeline,
+      violations: profile.timeline.map((t) => ({
+        type: t.summary,
+        eventType: t.type,
+        category: t.category,
+        status: t.status,
+        outcome: t.outcome,
+        fieldHint: t.fieldHint,
+        time: t.clientOccurredAt,
+        count: t.count || 1,
+      })),
+    });
+  };
+
+  // Filter submissions by session first (case-insensitive)
+  const normalizedSelectedSessionId = String(selectedSessionId || '').toUpperCase().trim();
   const submissionsForSelectedSession = submissions.filter(sub => {
     if (selectedSessionId === 'all') return true;
-    return sub.session_id === selectedSessionId || sub.sessionId === selectedSessionId;
+    const subSessionId = String(sub.sessionId || sub.session_id || '').toUpperCase().trim();
+    return subSessionId === normalizedSelectedSessionId;
   });
 
   // Compute dynamic stats from the living database list
@@ -2873,7 +3991,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
   const countByStyle = (style: ThinkingStyle) => {
     return submissionsForSelectedSession.filter(s => {
       const currentCls = s.overriddenClassification || s.analysis.classification;
-      return currentCls === style;
+      return matchesThinkingStyleFilter(currentCls, style);
     }).length;
   };
 
@@ -2882,15 +4000,17 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
     return Math.round((countByStyle(style) / totalStudents) * 100);
   };
 
-  // Color mappings
-  const getClassInfo = (cls: ThinkingStyle) => {
+  // Color mappings (Phase B0: displays legacy 'خوف معرفي' as 'تخوف' without mutating stored records)
+  const getClassInfo = (cls: ThinkingStyle | string) => {
+    const displayLabel = getThinkingStyleDisplayLabel(cls);
+    if (matchesThinkingStyleFilter(cls, 'خوف معرفي')) {
+      return {
+        color: 'text-red-700 bg-red-100 border-red-200',
+        text: displayLabel,
+        badge: <span className="w-2 h-2 rounded-full bg-red-500 inline-block shrink-0" />
+      };
+    }
     switch (cls) {
-      case 'خوف معرفي':
-        return {
-          color: 'text-red-700 bg-red-100 border-red-200',
-          text: 'خوف معرفي',
-          badge: <span className="w-2 h-2 rounded-full bg-red-500 inline-block shrink-0" />
-        };
       case 'تفكير سطحي':
         return {
           color: 'text-amber-800 bg-amber-100 border-amber-200',
@@ -2917,7 +4037,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
   const filteredSubmissions = submissionsForSelectedSession.filter(sub => {
     const termMatches = sub.studentName.toLowerCase().includes(searchQuery.toLowerCase());
     const displayCls = sub.overriddenClassification || sub.analysis.classification;
-    const styleMatches = filterStyle === 'الكل' || displayCls === filterStyle;
+    const styleMatches = filterStyle === 'الكل' || matchesThinkingStyleFilter(displayCls, filterStyle);
     return termMatches && styleMatches;
   });
 
@@ -3758,9 +4878,8 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                   type="button"
                   onClick={() => {
                     fetchTeachersList();
-                    fetchSessions();
-                    fetchSubmissions();
-                    showToast('تم تحديث قواعد المعطيات المركزية بنجاح.');
+                    fetchAdminOverview();
+                    showToast('تم تحديث بيانات هيئة التدريس والملخص الإداري بنجاح.');
                   }}
                   className="p-2.5 bg-slate-800 hover:bg-slate-700 border border-slate-700/50 rounded-xl transition text-slate-300 hover:text-white"
                   title="تحديث البيانات"
@@ -3793,7 +4912,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
               </div>
             </div>
 
-            {/* Admin Stats Overview */}
+            {/* Admin Stats Overview (Phase B0: anonymized teacher metrics only; zero private session/student counts) */}
             <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
               <div className="bg-white p-6 rounded-[28px] border border-slate-200 shadow-sm flex items-center gap-4">
                 <div className="p-4 bg-blue-50 text-blue-600 rounded-2xl">
@@ -3801,27 +4920,31 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                 </div>
                 <div>
                   <span className="text-xs text-slate-400 block font-bold">هيئة التدريس المسجلة</span>
-                  <span className="text-2xl font-black text-slate-800 font-mono">{teachersList.length} أستاذ(ة)</span>
+                  <span className="text-2xl font-black text-slate-800 font-mono">
+                    {adminOverview?.teachersCount ?? teachersList.length} أستاذ(ة)
+                  </span>
                 </div>
               </div>
 
               <div className="bg-white p-6 rounded-[28px] border border-slate-200 shadow-sm flex items-center gap-4">
-                <div className="p-4 bg-violet-50 text-violet-600 rounded-2xl">
+                <div className="p-4 bg-slate-100 text-slate-500 rounded-2xl">
                   <FileText className="w-7 h-7" />
                 </div>
                 <div>
                   <span className="text-xs text-slate-400 block font-bold">إجمالي الجلسات التشخيصية</span>
-                  <span className="text-2xl font-black text-slate-800 font-mono">{sessions.length} جلسة نشطة</span>
+                  <span className="text-base font-black text-slate-600 block">غير متاح</span>
+                  <span className="text-[10px] text-slate-400 block">بلا مصدر مجمّع موثوق</span>
                 </div>
               </div>
 
               <div className="bg-white p-6 rounded-[28px] border border-slate-200 shadow-sm flex items-center gap-4">
-                <div className="p-4 bg-emerald-50 text-emerald-600 rounded-2xl">
+                <div className="p-4 bg-slate-100 text-slate-500 rounded-2xl">
                   <Users className="w-7 h-7" />
                 </div>
                 <div>
                   <span className="text-xs text-slate-400 block font-bold">مجموع التلامذة المقيّمين</span>
-                  <span className="text-2xl font-black text-slate-800 font-mono">{submissions.length} تلميذ(ة)</span>
+                  <span className="text-base font-black text-slate-600 block">غير متاح</span>
+                  <span className="text-[10px] text-slate-400 block">لا تُجلب بيانات التلاميذ الفردية</span>
                 </div>
               </div>
             </div>
@@ -3862,7 +4985,10 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
               </button>
               <button
                 type="button"
-                onClick={() => setActiveAdminTab('system')}
+                onClick={() => {
+                  setActiveAdminTab('system');
+                  runLiveSystemDiagnostics();
+                }}
                 className={`flex-1 min-w-[124px] py-2.5 text-center text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5 ${activeAdminTab === 'system' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500 hover:text-slate-800'}`}
               >
                 <Settings className="w-3.5 h-3.5" />
@@ -3874,18 +5000,19 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                 className={`flex-1 min-w-[124px] py-2.5 text-center text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5 ${activeAdminTab === 'sessions' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500 hover:text-slate-800'}`}
               >
                 <Clock className="w-3.5 h-3.5" />
-                <span>سجل الجلسات ({sessions.length})</span>
+                <span>حالة الجلسات</span>
               </button>
               <button
                 type="button"
                 onClick={() => {
                   setActiveAdminTab('reports');
                   fetchUserReports();
+                  fetchContactMessages();
                 }}
                 className={`flex-1 min-w-[124px] py-2.5 text-center text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5 ${activeAdminTab === 'reports' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500 hover:text-slate-800'}`}
               >
                 <AlertTriangle className="w-3.5 h-3.5" />
-                <span>بلاغات جودة الخدمة ({userReports.length})</span>
+                <span>البلاغات والرسائل ({userReports.length + contactMessages.length})</span>
               </button>
             </div>
 
@@ -4122,12 +5249,12 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                     <Building className="w-4 h-4 text-[#0284C7]" />
                     <span>إدارة وهيكلة المؤسسات التعليمية المنتسبة</span>
                   </h3>
-                  <p className="text-[11px] text-slate-400 mt-1 hidden sm:block">مراقبة توزع ومشاركة الثانويات التأهيلية وطاقم هيئة التدريس المفعل عبر التراب الوطني.</p>
+                  <p className="text-[11px] text-slate-400 mt-1 hidden sm:block">توزيع المؤسسات والمديريات بناءً على سجلات هيئة التدريس فقط دون الاطلاع على بيانات التلاميذ الخاصة.</p>
                 </div>
                 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-4">
                   <div className="p-4 bg-slate-50 border border-slate-200 rounded-2xl">
-                    <span className="text-[11px] text-slate-400 block font-bold">إجمالي المؤسسات النشطة</span>
+                    <span className="text-[11px] text-slate-400 block font-bold">إجمالي المؤسسات المسجلة</span>
                     <span className="text-lg sm:text-xl font-black text-slate-800 font-mono mt-1 block">{adminUniqueSchools.length} ثانوية تأهيلية</span>
                   </div>
                   <div className="p-4 bg-indigo-50/50 border border-indigo-100 rounded-2xl">
@@ -4136,11 +5263,9 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                       {Array.from(new Set(teachersList.map(t => t.province).filter(Boolean))).length} عمالة وإقليم
                     </span>
                   </div>
-                  <div className="p-4 bg-emerald-50/50 border border-emerald-100 rounded-2xl">
-                    <span className="text-[11px] text-emerald-700 block font-bold">معدل استجابات التلاميذ</span>
-                    <span className="text-lg sm:text-xl font-black text-emerald-900 font-mono mt-1 block">
-                      {adminUniqueSchools.length ? (submissions.length / adminUniqueSchools.length).toFixed(1) : 0} تلميذ / مؤسسة
-                    </span>
+                  <div className="p-4 bg-slate-50 border border-slate-200 rounded-2xl">
+                    <span className="text-[11px] text-slate-500 block font-bold">مؤشرات الجلسات والمشاركات</span>
+                    <span className="text-sm font-black text-slate-600 mt-1 block">غير متاح (بلا مصدر مجمّع موثوق)</span>
                   </div>
                 </div>
 
@@ -4149,35 +5274,33 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                   {adminUniqueSchools.length > 0 ? (
                     adminUniqueSchools.map((schoolName, idx) => {
                       const schoolTeachers = teachersList.filter(t => t.school === schoolName);
-                      const schoolSessions = sessions.filter(s => s.institution === schoolName);
-                      const schoolSubmissions = submissions.filter(sub => sub.institution === schoolName);
                       return (
                         <div key={`m-inst-${idx}`} className="p-4 rounded-2xl border border-slate-200 bg-slate-50/60 space-y-2.5">
                           <div className="flex items-start justify-between gap-2">
                             <h4 className="font-bold text-slate-800 text-xs leading-snug">{schoolName}</h4>
-                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${schoolSubmissions.length > 3 ? 'bg-green-100 text-green-700 border border-green-200' : 'bg-slate-100 text-slate-500'}`}>
-                              {schoolSubmissions.length > 3 ? 'نشاط متصاعد' : 'مستقر'}
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 bg-slate-100 text-slate-600 border border-slate-200">
+                              مسجلة
                             </span>
                           </div>
                           <div className="grid grid-cols-3 gap-2 text-center">
                             <div className="bg-white p-2 rounded-xl border border-slate-100">
                               <span className="text-[10px] text-slate-400 block">الأساتذة</span>
-                              <span className="font-bold font-mono text-xs text-slate-700">{schoolTeachers.length || 1}</span>
+                              <span className="font-bold font-mono text-xs text-slate-700">{schoolTeachers.length}</span>
                             </div>
                             <div className="bg-white p-2 rounded-xl border border-slate-100">
                               <span className="text-[10px] text-slate-400 block">الجلسات</span>
-                              <span className="font-bold font-mono text-xs text-indigo-600">{schoolSessions.length}</span>
+                              <span className="font-bold text-[10px] text-slate-400">غير متاح</span>
                             </div>
                             <div className="bg-white p-2 rounded-xl border border-slate-100">
-                              <span className="text-[10px] text-slate-400 block">التلاميذ</span>
-                              <span className="font-bold font-mono text-xs text-emerald-600">{schoolSubmissions.length}</span>
+                              <span className="text-[10px] text-slate-400 block">المشاركات</span>
+                              <span className="font-bold text-[10px] text-slate-400">غير متاح</span>
                             </div>
                           </div>
                         </div>
                       );
                     })
                   ) : (
-                    <div className="p-6 text-center text-slate-400 italic text-xs">لا توجد مؤسسات تعليمية في السجلات السحابية حالياً.</div>
+                    <div className="p-6 text-center text-slate-400 italic text-xs">لا توجد مؤسسات تعليمية في سجلات هيئة التدريس حالياً.</div>
                   )}
                 </div>
 
@@ -4187,27 +5310,25 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                     <thead className="bg-slate-50 text-slate-500 uppercase font-mono border-b border-slate-200">
                       <tr>
                         <th className="px-6 py-3 font-bold">اسم المؤسسة التعليمية</th>
-                        <th className="px-6 py-3 text-center font-bold">عدد الأساتذة الموجهين</th>
-                        <th className="px-6 py-3 text-center font-bold">عدد الجلسات الفعالة</th>
-                        <th className="px-6 py-3 text-center font-bold">مجموع مشاركات التلاميذ المقيّمين</th>
-                        <th className="px-6 py-3 text-left font-bold">الوضعية الحالية</th>
+                        <th className="px-6 py-3 text-center font-bold">عدد الأساتذة المسجلين</th>
+                        <th className="px-6 py-3 text-center font-bold">الجلسات</th>
+                        <th className="px-6 py-3 text-center font-bold">المشاركات المجمعة</th>
+                        <th className="px-6 py-3 text-left font-bold">مصدر البيانات</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
                       {adminUniqueSchools.length > 0 ? (
                         adminUniqueSchools.map((schoolName, idx) => {
                           const schoolTeachers = teachersList.filter(t => t.school === schoolName);
-                          const schoolSessions = sessions.filter(s => s.institution === schoolName);
-                          const schoolSubmissions = submissions.filter(sub => sub.institution === schoolName);
                           return (
                             <tr key={idx} className="hover:bg-slate-50/70 transition">
                               <td className="px-6 py-4 font-bold text-slate-800">{schoolName}</td>
-                              <td className="px-6 py-4 text-center font-bold font-mono text-slate-700">{schoolTeachers.length || 1} أستاذ(ة)</td>
-                              <td className="px-6 py-4 text-center font-bold font-mono text-indigo-600">{schoolSessions.length} جلسة</td>
-                              <td className="px-6 py-4 text-center font-bold font-mono text-emerald-600">{schoolSubmissions.length} تلميذ(ة)</td>
+                              <td className="px-6 py-4 text-center font-bold font-mono text-slate-700">{schoolTeachers.length} أستاذ(ة)</td>
+                              <td className="px-6 py-4 text-center text-slate-400 font-semibold">غير متاح</td>
+                              <td className="px-6 py-4 text-center text-slate-400 font-semibold">غير متاح</td>
                               <td className="px-6 py-4 text-left">
-                                <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold ${schoolSubmissions.length > 3 ? 'bg-green-100 text-green-700 border border-green-200' : 'bg-slate-100 text-slate-500'}`}>
-                                  {schoolSubmissions.length > 3 ? 'نشاط حيوي متصاعد' : 'مستقر'}
+                                <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-600 border border-slate-200">
+                                  سجل هيئة التدريس فقط
                                 </span>
                               </td>
                             </tr>
@@ -4215,7 +5336,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                         })
                       ) : (
                         <tr>
-                          <td colSpan={5} className="px-6 py-8 text-center text-slate-400 italic">لا توجد مؤسسات تعليمية في السجلات السحابية حالياً.</td>
+                          <td colSpan={5} className="px-6 py-8 text-center text-slate-400 italic">لا توجد مؤسسات تعليمية في سجلات هيئة التدريس حالياً.</td>
                         </tr>
                       )}
                     </tbody>
@@ -4225,163 +5346,113 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
             )}
 
             {activeAdminTab === 'content' && (
-              <div className="bg-white rounded-3xl sm:rounded-[32px] border border-slate-200 p-4 sm:p-6 shadow-sm space-y-5 sm:space-y-6 text-right" dir="rtl">
-                <div className="border-b border-slate-100 pb-4">
-                  <h3 className="font-extrabold text-slate-800 text-sm flex items-center gap-2">
-                    <Library className="w-4 h-4 text-[#0284C7]" />
-                    <span>مركبة إدارة المحتوى الفكري والتربوي</span>
-                  </h3>
-                  <p className="text-[11px] text-slate-400 mt-1">تنسيق وإدارة بنك الاستمارات التشخيصية، بنك الموارد ومقالات المحتوى البيداغوجي الموجه لرجال التعليم.</p>
-                </div>
-
-                <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-                  {/* Form Bank Sub-Section */}
-                  <div className="border border-slate-200 rounded-[24px] p-5 space-y-4">
-                    <div className="flex justify-between items-center text-xs">
-                      <span className="font-black text-slate-800 flex items-center gap-1.5">
+              <div className="space-y-6 text-right" dir="rtl">
+                {/* Real Firestore Form Bank Management */}
+                <div className="bg-white rounded-3xl sm:rounded-[32px] border border-slate-200 p-4 sm:p-6 shadow-sm space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
+                    <div>
+                      <h3 className="font-extrabold text-slate-900 text-sm sm:text-base flex items-center gap-2">
                         <ClipboardList className="w-4 h-4 text-[#0284C7]" />
-                        <span>بنك الاستمارات التشخيصية</span>
-                      </span>
-                      <span className="text-[10px] bg-slate-100 text-slate-500 px-2 py-0.5 rounded-lg font-bold font-mono">
-                        {customFormsList.length + 1} نماذج
-                      </span>
-                    </div>
-                    <div className="space-y-2.5">
-                      <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl text-xs flex justify-between items-center">
-                        <div>
-                          <span className="font-bold text-slate-800 block">الاستمارة الفلسفية المعيارية</span>
-                          <span className="text-[9px] text-slate-400 block font-mono">12 معيار تقييمي</span>
-                        </div>
-                        <span className="text-[9px] bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-md font-bold">افتراضية نشطة</span>
-                      </div>
-                      {customFormsList.map((form) => (
-                        <div key={form.id} className="p-3 bg-slate-50 border border-slate-200 rounded-xl text-xs flex justify-between items-center">
-                          <div>
-                            <span className="font-bold text-slate-800 block">{form.title}</span>
-                            <span className="text-[9px] text-slate-400 block font-mono">{form.fieldCount} حقول إدخال</span>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setCustomFormsList(prev => prev.filter(f => f.id !== form.id));
-                              showToast('تم تعديل وحظر نشر الاستمارة المحددة.');
-                            }}
-                            className="text-[9px] text-red-600 hover:underline cursor-pointer"
-                          >
-                            حذف النموذج
-                          </button>
-                        </div>
-                      ))}
+                        <span>بنك الاستمارات التشخيصية السحابي</span>
+                      </h3>
+                      <p className="text-xs text-slate-500 mt-1">
+                        الاستمارات المعيارية والمخصصة المسجلة في Firestore ·{' '}
+                        <span className="font-mono tabular-nums font-bold text-slate-700">
+                          {availableForms.length} استمارات متاحة
+                        </span>
+                      </p>
                     </div>
                     <button
                       type="button"
                       onClick={() => {
-                        const newID = `custom-${Date.now()}`;
-                        setCustomFormsList([...customFormsList, { id: newID, title: `استبيان مقترن بالتمثلات ${customFormsList.length + 3}`, fieldCount: 3, type: 'visual' }]);
-                        showToast('تمت إضافة نموذج استمارة فارغ جاهز لإدارة التطوير ببنك الاستمارات.');
+                        fetchAvailableForms();
+                        showToast('تمت مزامنة قائمة الاستمارات من السحابة.');
                       }}
-                      className="w-full text-center py-2.5 border-2 border-dashed border-indigo-200 hover:border-indigo-400 text-indigo-600 rounded-xl text-xs font-bold transition flex items-center justify-center gap-1.5 cursor-pointer"
+                      className="min-h-[44px] px-4 py-2 bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition shrink-0"
                     >
-                      <Plus className="w-4 h-4" />
-                      إضافة استمارة جديدة
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>تحديث الاستمارات</span>
                     </button>
                   </div>
 
-                  {/* Resource Bank Sub-Section */}
-                  <div className="border border-slate-200 rounded-[24px] p-5 space-y-4">
-                    <div className="flex justify-between items-center text-xs">
-                      <span className="font-black text-slate-800 flex items-center gap-1.5">
-                        <BookOpen className="w-4 h-4 text-[#0284C7]" />
-                        <span>بنك الموارد والتوثيق الفلسفي</span>
-                      </span>
-                      <span className="text-[10px] bg-slate-100 text-slate-500 px-2 py-0.5 rounded-lg font-bold font-mono">نشط</span>
+                  {availableForms.length === 0 ? (
+                    <div className="p-6 text-center text-xs text-slate-500 bg-slate-50 rounded-2xl border border-dashed border-slate-200">
+                      لا توجد استمارات محفوظة حالياً.
                     </div>
-                    <div className="space-y-2.5">
-                      <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl text-xs flex justify-between items-center">
-                        <div>
-                          <span className="font-bold text-slate-800 block">كتاب التوجيهات التربوية الوطنية</span>
-                          <span className="text-[9px] text-slate-400 block">ملف PDF رسمي (النسخة الكاملة)</span>
-                        </div>
-                        <span className="text-[9px] text-slate-500 font-bold">مفعل</span>
-                      </div>
-                      <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl text-xs flex justify-between items-center">
-                        <div>
-                          <span className="font-bold text-slate-800 block">بطاقات بيداغوجية لمفهوم الشخص والوعي</span>
-                          <span className="text-[9px] text-slate-400 block">حقيبة المدرس الرقمية</span>
-                        </div>
-                        <span className="text-[9px] text-slate-500 font-bold">مفعل</span>
-                      </div>
-                      <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl text-xs flex justify-between items-center">
-                        <div>
-                          <span className="font-bold text-slate-800 block">ملخص منهاج التفكير السلوكي والمدني</span>
-                          <span className="text-[9px] text-slate-400 block">دليل تكميلي</span>
-                        </div>
-                        <span className="text-[9px] text-slate-500 font-bold">مؤرشف</span>
-                      </div>
+                  ) : (
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                      {availableForms.map((form: any) => {
+                        const isOfficial = Boolean(form.isTemplate || form.formId === 'official-perceptions');
+                        const qCount = Array.isArray(form.questions) ? form.questions.length : 12;
+                        return (
+                          <div
+                            key={form.formId}
+                            className="p-4 bg-slate-50/70 border border-slate-200 rounded-2xl flex flex-col justify-between gap-3"
+                          >
+                            <div>
+                              <h4 className="font-black text-slate-900 text-xs">{form.title}</h4>
+                              <p className="text-[11px] text-slate-500 mt-1 font-mono tabular-nums">
+                                {qCount} سؤال · {isOfficial ? 'قالب رسمي' : form.teacherEmail || 'مخصصة'}
+                              </p>
+                            </div>
+                            <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200/70">
+                              <span className={`text-[11px] font-bold ${isOfficial ? 'text-emerald-700' : 'text-blue-700'}`}>
+                                {isOfficial ? 'مفعلة افتراضياً' : 'متزامنة سحابياً'}
+                              </span>
+                              {!isOfficial && (
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    const delRes = await deleteFormInFirestore(form.formId);
+                                    if (delRes.ok) {
+                                      await deleteLocalForm(form.formId).catch(() => {});
+                                      setAvailableForms((prev) => prev.filter((f: any) => f.formId !== form.formId));
+                                      showToast('تم حذف الاستمارة المخصصة من السحابة بنجاح.');
+                                    } else {
+                                      showToast(delRes.error || 'تعذر حذف الاستمارة من السحابة.');
+                                    }
+                                  }}
+                                  className="min-h-[36px] px-2.5 py-1 text-xs font-bold text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer transition"
+                                >
+                                  حذف
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => showToast('تحت التطوير الفني - سيتم رفع المورد وربطه مع قاعدة البيانات قريباً.')}
-                      className="w-full text-center py-2.5 border-2 border-dashed border-slate-200 hover:border-slate-400 text-slate-700 rounded-xl text-xs font-bold transition flex items-center justify-center gap-1.5 cursor-pointer"
-                    >
-                      <Plus className="w-4 h-4" />
-                      إضافة مورد لغرفة التدريس
-                    </button>
-                  </div>
-
-                  {/* Educational Content Sub-Section */}
-                  <div className="border border-slate-200 rounded-[24px] p-5 space-y-4">
-                    <div className="flex justify-between items-center text-xs">
-                      <span className="font-black text-slate-800 flex items-center gap-1.5">
-                        <FileText className="w-4 h-4 text-[#0284C7]" />
-                        <span>المحتوى التعليمي والبيداغوجي</span>
-                      </span>
-                      <span className="text-[10px] bg-slate-100 text-slate-500 px-2 py-0.5 rounded-lg font-bold font-mono">3 منشورات</span>
-                    </div>
-                    <div className="space-y-2.5">
-                      <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl text-xs flex justify-between items-center">
-                        <div>
-                          <span className="font-bold text-slate-800 block">منهجية تحليل القولة الإشكالية</span>
-                          <span className="text-[9px] text-slate-400 block">مقالة موجهة لمستوى الثانية بكالوريا</span>
-                        </div>
-                      </div>
-                      <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl text-xs flex justify-between items-center">
-                        <div>
-                          <span className="font-bold text-slate-800 block">جدلية الأنا والآخر بوعي المتعلم</span>
-                          <span className="text-[9px] text-slate-400 block font-semibold">أطروحة تربوية</span>
-                        </div>
-                      </div>
-                      <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl text-xs flex justify-between items-center">
-                        <div>
-                          <span className="font-bold text-slate-800 block">دليل إدارة الحوار التوليدي السقراطي</span>
-                          <span className="text-[9px] text-slate-400 block">مهارات التفلسف التوجيهي</span>
-                        </div>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => showToast('سيتم تمكين رفع المحتوى التعليمي بعد إنهاء إعدادات المخدم.')}
-                      className="w-full text-center py-2 border border-indigo-100 hover:bg-indigo-50 text-indigo-700 rounded-xl text-xs font-bold transition cursor-pointer"
-                    >
-                      كتابة ونشر منشور جديد
-                    </button>
-                  </div>
+                  )}
                 </div>
+
+                {/* Real Firestore Pedagogical Resources & Articles Manager */}
+                <PedagogicalResourcesPanel mode="admin" onShowToast={(msg) => showToast(msg)} />
               </div>
             )}
 
             {activeAdminTab === 'system' && (
               <div className="bg-white rounded-3xl sm:rounded-[32px] border border-slate-200 p-4 sm:p-6 shadow-sm space-y-5 sm:space-y-6 text-right" dir="rtl">
-                <div className="border-b border-slate-100 pb-4">
-                  <h3 className="font-extrabold text-slate-800 text-sm flex items-center gap-2">
-                    <Settings className="w-4 h-4 text-[#0284C7]" />
-                    <span>إدارة وصيانة نظام فِيلوسكان</span>
-                  </h3>
-                  <p className="text-[11px] text-slate-400 mt-1 hidden sm:block">نسخ احتياطي فوري للسلامة القصوى، ومراقبة تفاصيل الأداء وقنوات الاتصال السحابية بـ Firebase.</p>
+                <div className="border-b border-slate-100 pb-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <h3 className="font-extrabold text-slate-800 text-sm flex items-center gap-2">
+                      <Settings className="w-4 h-4 text-[#0284C7]" />
+                      <span>إدارة وصيانة نظام فِيلوسكان</span>
+                    </h3>
+                    <p className="text-[11px] text-slate-400 mt-1 hidden sm:block">نسخ احتياطي فوري للسلامة القصوى، ومراقبة الفحص الحي لحالة الخادم وقنوات Firebase.</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={runLiveSystemDiagnostics}
+                    disabled={systemDiagnostics.checking}
+                    className="min-h-[44px] px-4 py-2 bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer transition shrink-0"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${systemDiagnostics.checking ? 'animate-spin' : ''}`} />
+                    <span>{systemDiagnostics.checking ? 'جاري الفحص...' : 'إعادة الفحص الحي'}</span>
+                  </button>
                 </div>
 
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 sm:gap-6">
-                  {/* Left Column: Backup, error registry */}
+                  {/* Left Column: Backup & Real Health Diagnostics */}
                   <div className="space-y-4">
                     {/* Backup Panel */}
                     <div className="p-4 sm:p-5 border border-slate-200 rounded-[20px] bg-slate-50 space-y-3">
@@ -4389,7 +5460,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                         <Package className="w-4 h-4 text-[#0284C7]" />
                         <span>النسخ الاحتياطي وحماية البيانات الاستراتيجية</span>
                       </h4>
-                      <p className="text-[11px] text-slate-400">تنزيل نسخة مطابقة للاستعمال المركزي تتضمن كافة الأساتذة، وجلسات التشخيص الحية، واستمارات التلاميذ المقيّمة من سحابة Firestore بملف JSON واحد.</p>
+                      <p className="text-[11px] text-slate-500">تنزيل نسخة مطابقة للاستعمال المركزي تتضمن كافة الأساتذة، وجلسات التشخيص الحية، واستمارات التلاميذ المقيّمة من سحابة Firestore بملف JSON واحد.</p>
                       
                       <button
                         type="button"
@@ -4422,32 +5493,54 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                       </button>
                     </div>
 
-                    {/* Network Logs and Errors Panel */}
+                    {/* Real Live Diagnostics Panel */}
                     <div className="p-4 sm:p-5 border border-slate-200 rounded-[20px] space-y-3">
-                      <h4 className="font-extrabold text-slate-800 text-xs flex items-center gap-1.5">
-                        <ShieldCheck className="w-4 h-4 text-emerald-600" />
-                        <span>مراقبة الأخطاء وقنوات السلامة السحابية</span>
-                      </h4>
-                      <div className="space-y-2.5 font-mono text-[10px]">
+                      <div className="flex items-center justify-between gap-2">
+                        <h4 className="font-extrabold text-slate-800 text-xs flex items-center gap-1.5">
+                          <ShieldCheck className="w-4 h-4 text-emerald-600" />
+                          <span>نتائج الفحص الحي للخادم والقنوات السحابية</span>
+                        </h4>
+                        {systemDiagnostics.checkedAt && (
+                          <span className="text-[10px] font-mono tabular-nums text-slate-400">
+                            {new Date(systemDiagnostics.checkedAt).toLocaleTimeString('ar-MA')}
+                          </span>
+                        )}
+                      </div>
+                      <div className="space-y-2.5 font-mono text-[11px] tabular-nums">
                         <div className="flex flex-wrap justify-between items-center gap-2 bg-slate-50 p-2.5 rounded-lg">
-                          <span className="text-slate-500 font-bold">اتصال Firestore DB Sockets</span>
-                          <span className="text-emerald-700 font-bold inline-flex items-center gap-1"><CheckCircle2 className="w-3.5 h-3.5" /> متصل ومستقر</span>
+                          <span className="text-slate-600 font-bold">نقطة فحص الخادم (/api/health)</span>
+                          <span className={`font-bold inline-flex items-center gap-1 ${systemDiagnostics.ok ? 'text-emerald-700' : 'text-amber-700'}`}>
+                            {systemDiagnostics.ok ? <CheckCircle2 className="w-3.5 h-3.5" /> : <AlertCircle className="w-3.5 h-3.5" />}
+                            {systemDiagnostics.checking
+                              ? 'جاري القياس...'
+                              : systemDiagnostics.ok
+                              ? `سليم (${systemDiagnostics.latencyMs ?? '—'} ms)`
+                              : systemDiagnostics.error || 'غير مفحوص بعد'}
+                          </span>
                         </div>
                         <div className="flex flex-wrap justify-between items-center gap-2 bg-slate-50 p-2.5 rounded-lg">
-                          <span className="text-slate-500 font-bold">استجابة بوابة الذكاء الاصطناعي Gemini</span>
-                          <span className="text-emerald-700 font-bold inline-flex items-center gap-1"><CheckCircle2 className="w-3.5 h-3.5" /> مستقر (110ms)</span>
+                          <span className="text-slate-600 font-bold">مفتاح Gemini على الخادم</span>
+                          <span className={`font-bold ${systemDiagnostics.geminiConfigured ? 'text-emerald-700' : 'text-amber-700'}`}>
+                            {systemDiagnostics.geminiConfigured === null
+                              ? '—'
+                              : systemDiagnostics.geminiConfigured
+                              ? 'مهيأ ونشط'
+                              : 'غير مهيأ (تحليل محلي احتياطي)'}
+                          </span>
                         </div>
                         <div className="flex flex-wrap justify-between items-center gap-2 bg-slate-50 p-2.5 rounded-lg">
-                          <span className="text-slate-500 font-bold">سلك معالجة الاستشارات وإرسال البيانات</span>
-                          <span className="text-slate-700 font-bold">0 خطأ (استقرار 100%)</span>
+                          <span className="text-slate-600 font-bold">المصادقة السحابية Firebase</span>
+                          <span className={`font-bold ${systemDiagnostics.authActive ? 'text-emerald-700' : 'text-amber-700'}`}>
+                            {systemDiagnostics.authActive ? 'جلسة مشرف موثقة' : 'بانتظار توثيق Firebase'}
+                            {systemDiagnostics.firebaseConfigured ? ' · الإعداد متوفر' : ''}
+                          </span>
                         </div>
                       </div>
                     </div>
                   </div>
 
-                  {/* Right Column: Platform Configuration Settings */}
+                  {/* Right Column: Platform Configuration Settings + Real Dataset Totals */}
                   <div className="space-y-4">
-                    {/* Settings Switch panel */}
                     <div className="p-4 sm:p-5 border border-slate-200 rounded-[20px] space-y-4">
                       <h4 className="font-extrabold text-slate-800 text-xs flex items-center gap-1.5">
                         <SlidersHorizontal className="w-4 h-4 text-[#0284C7]" />
@@ -4525,32 +5618,33 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                       </div>
                     </div>
 
-                    {/* Performance Monitoring Stats panel */}
+                    {/* Real Loaded Records & Uptime Summary */}
                     <div className="p-5 border border-slate-200 rounded-[20px] space-y-3.5 bg-white">
                       <h4 className="font-extrabold text-slate-800 text-xs flex items-center gap-1.5">
                         <Activity className="w-4 h-4 text-[#0284C7]" />
-                        <span>مراقبة وحماية أداء وموارد خادم الاستضافة</span>
+                        <span>مؤشرات البيانات الفعلية وزمن تشغيل الخادم</span>
                       </h4>
                       
-                      <div className="space-y-3.5">
-                        <div className="space-y-1">
-                          <div className="flex justify-between text-[11px] font-bold text-slate-500">
-                            <span>سرعة الاستجابة الزمنية لمعالجة التقارير البداغوجية</span>
-                            <span className="font-mono text-emerald-600 font-extrabold">98.5% (سريعة جداً)</span>
-                          </div>
-                          <div className="w-full bg-slate-100 h-2 rounded-full overflow-hidden">
-                            <div className="h-full rounded-full w-[98.5%] bg-emerald-500" />
-                          </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 tabular-nums text-center">
+                        <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl">
+                          <span className="text-[10px] text-slate-500 block font-bold">الأساتذة</span>
+                          <strong className="text-base font-black font-mono text-slate-900">{teachersList.length}</strong>
                         </div>
-
-                        <div className="space-y-1">
-                          <div className="flex justify-between text-[11px] font-bold text-slate-500">
-                            <span>معدل استهلاك الذاكرة السحابية المخصصة (RAM Cluster)</span>
-                            <span className="font-mono text-indigo-600 font-extrabold">41.2%</span>
-                          </div>
-                          <div className="w-full bg-slate-100 h-2 rounded-full overflow-hidden">
-                            <div className="bg-indigo-600 h-full rounded-full w-[41.2%]" />
-                          </div>
+                        <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl">
+                          <span className="text-[10px] text-slate-500 block font-bold">الجلسات</span>
+                          <strong className="text-base font-black font-mono text-slate-900">{sessions.length}</strong>
+                        </div>
+                        <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl">
+                          <span className="text-[10px] text-slate-500 block font-bold">المشاركات</span>
+                          <strong className="text-base font-black font-mono text-slate-900">{submissions.length}</strong>
+                        </div>
+                        <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl">
+                          <span className="text-[10px] text-slate-500 block font-bold">تشغيل الخادم</span>
+                          <strong className="text-sm font-black font-mono text-slate-900">
+                            {systemDiagnostics.uptimeSeconds !== null
+                              ? `${Math.floor(systemDiagnostics.uptimeSeconds / 60)} د`
+                              : '—'}
+                          </strong>
                         </div>
                       </div>
                     </div>
@@ -4560,280 +5654,186 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
             )}
 
             {activeAdminTab === 'sessions' && (
-              <div className="bg-white rounded-3xl sm:rounded-[32px] border border-slate-200 overflow-hidden shadow-sm">
-                <div className="p-4 sm:p-6 border-b border-slate-100 bg-slate-50/50">
-                  <h3 className="font-extrabold text-slate-800 text-sm">السجل الكلي للجلسات المفتوحة عبر التراب الوطني</h3>
-                </div>
-
-                {/* Mobile Cards for Admin Sessions */}
-                <div className="md:hidden divide-y divide-slate-100" dir="rtl">
-                  {sessions.length > 0 ? (
-                    sessions.map((sess) => (
-                      <div key={`m-adm-sess-${sess.sessionId}`} className="p-4 space-y-2.5">
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="min-w-0">
-                            <h4 className="font-bold text-slate-800 text-xs">{sess.title} [فوج {sess.classNumber}]</h4>
-                            <p className="text-[11px] text-slate-500 mt-0.5">{sess.teacherName || 'أستاذ منضم'} • {sess.level} ({sess.stream})</p>
-                          </div>
-                          <span className="font-mono font-bold text-xs text-indigo-600 bg-indigo-50 px-2 py-0.5 rounded-lg shrink-0">{sess.sessionId}</span>
-                        </div>
-                        <div className="flex flex-wrap gap-2">
-                          <button
-                            type="button"
-                            onClick={() => handleCopySessionId(sess.sessionId)}
-                            className="flex-1 min-h-[42px] bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5"
-                          >
-                            {copiedSessionId === sess.sessionId ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                            <span>نسخ الرمز</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleCopySessionLink(sess.sessionId)}
-                            className="flex-1 min-h-[42px] bg-indigo-50 hover:bg-indigo-100 text-indigo-700 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5"
-                          >
-                            {copiedLinkSessionId === sess.sessionId ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                            <span>نسخ الرابط</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteSessionByAdmin(sess.sessionId)}
-                            className="min-h-[42px] px-3 text-red-600 hover:bg-red-50 border border-red-100 rounded-xl transition text-xs font-bold"
-                          >
-                            حذف
-                          </button>
-                        </div>
-                      </div>
-                    ))
-                  ) : (
-                    <div className="p-8 text-center text-slate-400 italic text-xs">لا توجد جلسات تشخيصية فعالة حالياً.</div>
-                  )}
-                </div>
-
-                {/* Desktop Table */}
-                <div className="hidden md:block overflow-x-auto">
-                  <table className="w-full text-right text-xs" dir="rtl">
-                    <thead className="bg-slate-50 text-slate-500 uppercase font-mono border-b border-slate-200">
-                      <tr>
-                        <th className="px-6 py-4 font-bold">الرمز الفريد</th>
-                        <th className="px-6 py-4 font-bold">اسم الأستاذ الموجه</th>
-                        <th className="px-6 py-4 font-bold">العنوان وتفاصيل الفئة</th>
-                        <th className="px-6 py-4 font-bold">المستوى الدراسي والمسلك</th>
-                        <th className="px-6 py-4 font-bold">رابط الولوج المباشر</th>
-                        <th className="px-6 py-4 text-left font-bold">التحكم المركزي</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {sessions.length > 0 ? (
-                        sessions.map((sess) => (
-                          <tr key={sess.sessionId} className="hover:bg-slate-50/70 transition">
-                            <td className="px-6 py-4 font-mono font-bold text-indigo-600">
-                              <div className="flex items-center gap-1.5 justify-start">
-                                <span>{sess.sessionId}</span>
-                                <button
-                                  type="button"
-                                  onClick={() => handleCopySessionId(sess.sessionId)}
-                                  className="p-1 hover:bg-slate-100 rounded text-slate-400 hover:text-indigo-600 transition"
-                                  title="نسخ الرمز"
-                                >
-                                  {copiedSessionId === sess.sessionId ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                                </button>
-                              </div>
-                            </td>
-                            <td className="px-6 py-4">
-                              <span className="font-bold text-slate-800 block">{sess.teacherName || 'أستاذ منضم'}</span>
-                              <span className="text-[10px] text-slate-400 block font-mono">{sess.teacherEmail}</span>
-                            </td>
-                            <td className="px-6 py-4 text-slate-700 font-semibold">{sess.title} [فوج {sess.classNumber}]</td>
-                            <td className="px-6 py-4 text-slate-600">
-                              <span className="block">{sess.level}</span>
-                              <span className="text-[10px] block font-semibold text-slate-400">{sess.stream}</span>
-                            </td>
-                            <td className="px-6 py-4">
-                              <div className="flex items-center gap-1.5 justify-start">
-                                <span className="text-indigo-600 font-mono text-[10px]">
-                                  /session/{sess.sessionId}
-                                </span>
-                                <button
-                                  type="button"
-                                  onClick={() => handleCopySessionLink(sess.sessionId)}
-                                  className="p-1 hover:bg-slate-100 rounded text-slate-400 hover:text-indigo-600 transition"
-                                  title="نسخ الرابط المباشر"
-                                >
-                                  {copiedLinkSessionId === sess.sessionId ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                                </button>
-                              </div>
-                            </td>
-                            <td className="px-6 py-4 text-left">
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteSessionByAdmin(sess.sessionId)}
-                                className="p-2 text-red-600 hover:bg-red-50 border border-red-100 rounded-xl transition text-[10px] font-bold"
-                              >
-                                حذف الجلسة الكلية
-                              </button>
-                            </td>
-                          </tr>
-                        ))
-                      ) : (
-                        <tr>
-                          <td colSpan={6} className="px-6 py-12 text-center text-slate-400 italic">
-                            لا توجد جلسات تشخيصية فعالة حالياً.
-                          </td>
-                        </tr>
-                      )}
-                    </tbody>
-                  </table>
+              <div className="bg-white rounded-3xl sm:rounded-[32px] border border-slate-200 overflow-hidden shadow-sm p-6 sm:p-8 text-right" dir="rtl">
+                <div className="flex items-start gap-4 max-w-2xl">
+                  <div className="p-3 rounded-2xl bg-slate-100 text-slate-600 shrink-0">
+                    <ShieldCheck className="w-6 h-6" />
+                  </div>
+                  <div className="space-y-2">
+                    <h3 className="font-extrabold text-slate-900 text-sm sm:text-base">
+                      بيانات الجلسات الخاصة غير متاحة تلقائياً للوحة المدير
+                    </h3>
+                    <p className="text-xs text-slate-600 leading-relaxed">
+                      احتراماً لاستقلالية الأساتذة وخصوصية الأقسام الدراسية، لا تقوم لوحة إدارة المنصة بجلب أو عرض قائمة جلسات الأساتذة الخاصة أو روابطها المباشرة دون صلاحية مستقلة صريحة.
+                    </p>
+                    <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-bold">
+                      <span>إحصائيات الجلسات المجمعة: غير متاحة حالياً لغياب مصدر مجمّع موثوق.</span>
+                    </div>
+                  </div>
                 </div>
               </div>
             )}
 
             {activeAdminTab === 'stats' && (
-              <div className="bg-white rounded-3xl sm:rounded-[32px] border border-slate-200 overflow-hidden shadow-sm">
-                <div className="p-4 sm:p-6 border-b border-slate-100 flex justify-between items-center bg-slate-50/50">
+              <div className="bg-white rounded-3xl sm:rounded-[32px] border border-slate-200 overflow-hidden shadow-sm p-6 sm:p-8 space-y-6 text-right" dir="rtl">
+                <div className="border-b border-slate-100 pb-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div>
-                    <h3 className="font-extrabold text-slate-800 text-sm">الأرشيف العام لملفات تشخيص التلامذة المسجلين</h3>
-                    <p className="text-[11px] text-slate-400 mt-1 hidden sm:block">يطلع مفتش الإدارة مكمّناً على أي ملف للمعاينة وتفحص جودة التقارير التربوية.</p>
+                    <h3 className="font-extrabold text-slate-900 text-sm sm:text-base">
+                      الإحصائيات العامة المجمعة ومجهولة الهوية
+                    </h3>
+                    <p className="text-xs text-slate-500 mt-1">
+                      تقتصر لوحة المدير على مؤشرات المنصة المجمعة فقط؛ تم إيقاف عرض أسماء التلاميذ أو إجاباتهم الفردية أو سجلات المخالفات الخاصة.
+                    </p>
+                  </div>
+                  <span className="px-3 py-1 rounded-full bg-slate-100 border border-slate-200 text-slate-700 text-[11px] font-bold self-start sm:self-center">
+                    مجهول الهوية
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200">
+                    <span className="text-[11px] text-slate-500 block font-bold">حسابات الأساتذة المسجلة</span>
+                    <span className="text-2xl font-black text-slate-900 font-mono mt-1 block">
+                      {adminOverview?.teachersCount ?? teachersList.length}
+                    </span>
+                    <span className="text-[10px] text-slate-400 mt-1 block">
+                      نشط: {adminOverview?.activeTeachersCount ?? teachersList.filter((t) => !t.isDisabled).length} · معطّل: {adminOverview?.disabledTeachersCount ?? teachersList.filter((t) => t.isDisabled).length}
+                    </span>
+                  </div>
+                  <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200">
+                    <span className="text-[11px] text-slate-500 block font-bold">المؤسسات المسجلة</span>
+                    <span className="text-2xl font-black text-slate-900 font-mono mt-1 block">
+                      {adminOverview?.schoolsCount ?? adminUniqueSchools.length}
+                    </span>
+                    <span className="text-[10px] text-slate-400 mt-1 block">مستخرجة من حسابات الأساتذة فقط</span>
+                  </div>
+                  <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200">
+                    <span className="text-[11px] text-slate-500 block font-bold">المديريات / الأقاليم</span>
+                    <span className="text-2xl font-black text-slate-900 font-mono mt-1 block">
+                      {adminOverview?.provincesCount ?? Array.from(new Set(teachersList.map((t) => t.province).filter(Boolean))).length}
+                    </span>
+                    <span className="text-[10px] text-slate-400 mt-1 block">مستخرجة من حسابات الأساتذة فقط</span>
                   </div>
                 </div>
 
-                {/* Mobile Cards for Admin Stats Archive */}
-                <div className="md:hidden divide-y divide-slate-100" dir="rtl">
-                  {submissions.length > 0 ? (
-                    submissions.map((sub, idx) => {
-                      const actualCls = sub.overriddenClassification || sub.analysis.classification;
-                      const info = getClassInfo(actualCls);
-                      const maxMetric = Math.max(
-                        sub.analysis.metrics.criticalThinking,
-                        sub.analysis.metrics.cognitiveCuriosity,
-                        sub.analysis.metrics.cognitiveFear,
-                        sub.analysis.metrics.shallowThinking
-                      );
-                      return (
-                        <div key={`m-archive-sub-${sub.id || idx}`} className="p-4 space-y-2.5">
-                          <div className="flex items-start justify-between gap-2">
-                            <div>
-                              <h4 className="font-bold text-slate-800 text-sm">{sub.studentName}</h4>
-                              <span className="text-[10px] text-slate-400 font-mono block mt-0.5">
-                                {new Date(sub.submittedAt).toLocaleDateString('ar-MA')} • أعلى مؤشر: {maxMetric}%
-                              </span>
-                            </div>
-                            <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold border shrink-0 ${info.color}`}>
-                              {info.badge} {info.text}
-                            </span>
-                          </div>
-                          <div className="flex gap-2">
-                            <button
-                              type="button"
-                              onClick={() => openStudentDetails(sub)}
-                              className="flex-1 min-h-[42px] bg-blue-50 text-blue-600 hover:bg-blue-100 border border-blue-200 rounded-xl transition text-xs font-bold flex items-center justify-center gap-1.5"
-                            >
-                              <Eye className="w-4 h-4" />
-                              فتح الملف
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteSubmission(sub.id)}
-                              className="min-h-[42px] px-3.5 text-red-600 hover:bg-red-50 border border-red-100 rounded-xl transition text-xs font-bold flex items-center justify-center"
-                              title="حذف ملف التلميذ"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })
-                  ) : (
-                    <div className="p-8 text-center text-slate-400 italic text-xs">السياق العام خالٍ من أي ملفات لتشخيص التلاميذ حالياً.</div>
-                  )}
-                </div>
-
-                {/* Desktop Table */}
-                <div className="hidden md:block overflow-x-auto">
-                  <table className="w-full text-right text-xs" dir="rtl">
-                    <thead className="bg-slate-50 text-slate-500 uppercase font-mono border-b border-slate-200">
-                      <tr>
-                        <th className="px-6 py-4 font-bold">اسم التلميذ</th>
-                        <th className="px-6 py-4 font-bold">النمط المعرفي والوجداني المهيمن</th>
-                        <th className="px-6 py-4 font-bold">تاريخ الإنجاز</th>
-                        <th className="px-6 py-3.5 text-center font-bold">أعلى مؤشر عددي</th>
-                        <th className="px-6 py-4 font-bold text-left">المعاينة وتطهير السجلات</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {submissions.length > 0 ? (
-                        submissions.map((sub, idx) => {
-                          const actualCls = sub.overriddenClassification || sub.analysis.classification;
-                          const info = getClassInfo(actualCls);
-                          return (
-                            <tr key={`archive-sub-${sub.id || idx}`} className="hover:bg-slate-50/70 transition">
-                              <td className="px-6 py-4 font-bold text-slate-800">{sub.studentName}</td>
-                              <td className="px-6 py-4">
-                                <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold border ${info.color}`}>
-                                  {info.badge} {info.text}
-                                </span>
-                              </td>
-                              <td className="px-6 py-4 text-slate-400 font-mono text-[10px]">
-                                {new Date(sub.submittedAt).toLocaleDateString('ar-MA')}
-                              </td>
-                              <td className="px-6 py-4 text-center font-mono font-bold text-slate-700">
-                                {Math.max(
-                                  sub.analysis.metrics.criticalThinking,
-                                  sub.analysis.metrics.cognitiveCuriosity,
-                                  sub.analysis.metrics.cognitiveFear,
-                                  sub.analysis.metrics.shallowThinking
-                                )}%
-                              </td>
-                              <td className="px-6 py-4 text-left flex gap-1 justify-end">
-                                <button
-                                  type="button"
-                                  onClick={() => openStudentDetails(sub)}
-                                  className="p-2 bg-blue-50 text-blue-600 hover:bg-blue-100 border border-blue-200 rounded-xl transition text-[10px] font-bold inline-flex items-center gap-1"
-                                >
-                                  <Eye className="w-3.5 h-3.5" />
-                                  فتح الملف
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleDeleteSubmission(sub.id)}
-                                  className="p-2 text-red-600 hover:bg-red-50 border border-red-100 rounded-xl transition text-[10px] font-bold inline-flex items-center"
-                                  title="حذف ملف التلميذ"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
-                              </td>
-                            </tr>
-                          );
-                        })
-                      ) : (
-                        <tr>
-                          <td colSpan={5} className="px-6 py-12 text-center text-slate-400 italic">
-                            السياق العام خالٍ من أي ملفات لتشخيص التلاميذ حالياً.
-                          </td>
-                        </tr>
-                      )}
-                    </tbody>
-                  </table>
+                <div className="p-5 rounded-2xl bg-amber-50/70 border border-amber-200 flex items-start gap-3">
+                  <ShieldAlert className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+                  <div className="space-y-1 text-xs text-amber-900">
+                    <p className="font-extrabold">مؤشرات التمثلات والمشاركات المجمعة غير متاحة حالياً</p>
+                    <p className="leading-relaxed text-amber-800">
+                      لا يتوفر حالياً مصدر إحصائي مجمّع موثوق ومجهول الهوية على الخادم لحساب أعداد الجلسات أو توزيع تمثلات التلاميذ؛ لذلك لا تُعرض أي أرقام تقديرية ولا تُقرأ المشاركات الفردية نيابة عن الإدارة.
+                    </p>
+                  </div>
                 </div>
               </div>
             )}
 
             {activeAdminTab === 'reports' && (
               <div className="bg-white rounded-3xl sm:rounded-[32px] border border-slate-200 overflow-hidden shadow-sm">
-                <div className="p-4 sm:p-6 border-b border-slate-100 flex flex-col sm:flex-row justify-between items-start sm:items-center bg-slate-50/50 gap-3 sm:gap-4">
+                <div className="p-4 sm:p-6 border-b border-slate-100 flex flex-col lg:flex-row justify-between items-start lg:items-center bg-slate-50/50 gap-3 sm:gap-4">
                   <div>
-                    <h3 className="font-extrabold text-slate-800 text-sm">سجل بلاغات الجودة والملاحظات التقنية والتربوية</h3>
-                    <p className="text-[11px] text-slate-400 mt-1 hidden sm:block">تجد هنا جميع تقارير الأخطاء والاستفسارات والاقتراحات المرسلة من قبل زوار ومدرسي المنصة.</p>
+                    <h3 className="font-extrabold text-slate-800 text-sm">سجل بلاغات الجودة ورسائل التواصل العام</h3>
+                    <p className="text-[11px] text-slate-400 mt-1 hidden sm:block">تجد هنا جميع تقارير الأساتذة التقنية والتربوية، بالإضافة إلى رسائل الزوار المرسلة من نموذج التواصل.</p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={fetchUserReports}
-                    className="w-full sm:w-auto justify-center py-2.5 px-4 min-h-[44px] bg-slate-100 ring-1 ring-slate-200 text-slate-600 hover:bg-slate-200 font-bold transition rounded-xl text-xs flex items-center gap-1.5 cursor-pointer shadow-sm"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                    <span>تحديث قائمة البلاغات</span>
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto">
+                    <div className="flex bg-slate-100 p-1 rounded-xl border border-slate-200 gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setAdminReportsSubTab('reports')}
+                        className={`min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer transition ${
+                          adminReportsSubTab === 'reports' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                        }`}
+                      >
+                        البلاغات التقنية ({userReports.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAdminReportsSubTab('contact');
+                          fetchContactMessages();
+                        }}
+                        className={`min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer transition ${
+                          adminReportsSubTab === 'contact' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                        }`}
+                      >
+                        رسائل التواصل ({contactMessages.length})
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        fetchUserReports();
+                        fetchContactMessages();
+                      }}
+                      className="justify-center py-2.5 px-4 min-h-[44px] bg-slate-100 ring-1 ring-slate-200 text-slate-600 hover:bg-slate-200 font-bold transition rounded-xl text-xs flex items-center gap-1.5 cursor-pointer shadow-sm"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>تحديث السجل</span>
+                    </button>
+                  </div>
                 </div>
 
+                {adminReportsSubTab === 'contact' ? (
+                  <div className="p-4 sm:p-6">
+                    {isLoadingContactMessages ? (
+                      <div className="py-12 flex flex-col items-center justify-center space-y-3">
+                        <div className="w-8 h-8 border-3 border-blue-500 border-t-transparent rounded-full animate-spin" />
+                        <p className="text-xs text-slate-400 font-bold">جاري تحميل رسائل نموذج التواصل...</p>
+                      </div>
+                    ) : contactMessages.length === 0 ? (
+                      <div className="py-12 text-center text-slate-400 bg-slate-50 rounded-2xl border border-slate-200 p-6 text-xs flex flex-col items-center gap-2">
+                        <Inbox className="w-6 h-6 text-slate-400" />
+                        <span>لا توجد رسائل واردة من نموذج التواصل العام حتى الآن.</span>
+                      </div>
+                    ) : (
+                      <div className="space-y-3" dir="rtl">
+                        {contactMessages.map((msg) => (
+                          <div
+                            key={msg.id}
+                            className="p-4 rounded-2xl border border-slate-200 bg-slate-50/50 space-y-2.5"
+                          >
+                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                              <div>
+                                <h4 className="font-black text-slate-900 text-xs sm:text-sm">{msg.subject}</h4>
+                                <p className="text-[11px] text-slate-500 mt-0.5">
+                                  <strong className="text-slate-700">{msg.name}</strong> ·{' '}
+                                  <span className="font-mono">{msg.email}</span> ·{' '}
+                                  <span className="font-mono tabular-nums">
+                                    {new Date(msg.createdAt).toLocaleString('ar-MA')}
+                                  </span>
+                                </p>
+                              </div>
+                              <div className="flex items-center gap-2 shrink-0">
+                                <select
+                                  value={msg.status}
+                                  onChange={(e) =>
+                                    handleUpdateContactStatus(msg.id, e.target.value as 'new' | 'read' | 'archived')
+                                  }
+                                  className="min-h-[38px] px-2.5 py-1 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-700 cursor-pointer"
+                                >
+                                  <option value="new">رسالة جديدة</option>
+                                  <option value="read">تمت القراءة</option>
+                                  <option value="archived">مؤرشفة</option>
+                                </select>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteContactMessage(msg.id)}
+                                  aria-label={`حذف رسالة ${msg.subject}`}
+                                  className="min-h-[38px] min-w-[38px] p-2 bg-white hover:bg-rose-50 border border-slate-200 text-rose-600 rounded-xl flex items-center justify-center cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                            <p className="text-xs text-slate-700 leading-relaxed bg-white p-3 rounded-xl border border-slate-100 whitespace-pre-line">
+                              {msg.message}
+                            </p>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ) : (
                 <div className="p-4 sm:p-6">
                   {isLoadingReports ? (
                     <div className="py-12 flex flex-col items-center justify-center space-y-3">
@@ -5040,6 +6040,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                     </>
                   )}
                 </div>
+                )}
               </div>
             )}
           </motion.div>
@@ -5282,7 +6283,11 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                 </button>
 
                 <button
-                  onClick={fetchSubmissions}
+                  onClick={() =>
+                    fetchSessions().then((loadedSessions) => {
+                      fetchSubmissions(loadedSessions.map((s) => s.sessionId));
+                    })
+                  }
                   className="min-h-[44px] min-w-[44px] p-2.5 bg-slate-800 hover:bg-slate-700 border border-slate-700/50 rounded-xl transition text-slate-300 hover:text-white flex items-center justify-center"
                   title="تحديث البيانات"
                 >
@@ -5306,152 +6311,226 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
               </div>
             </div>
 
-            {/* Teacher Sub-Navigation Tabs (Desktop; mobile uses sticky bottom tab bar) */}
-            <div className="hidden md:flex flex-wrap bg-slate-100 p-1.5 rounded-2xl border border-slate-200 gap-1.5 md:w-fit font-sans" dir="rtl">
-              <motion.button
-                type="button"
-                onClick={() => setTeacherActiveTab('monitoring')}
-                whileHover={{ scale: 1.02, y: -0.5 }}
-                whileTap={{ scale: 0.98 }}
-                className={`py-2.5 px-4 text-center text-xs font-black rounded-xl transition-all duration-150 flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer ${
-                  teacherActiveTab === 'monitoring'
-                    ? 'bg-white text-slate-900 shadow-sm'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <BarChart3 className="w-4 h-4 text-sky-600" />
-                <span>لوحة القيادة والمراقبة</span>
-              </motion.button>
-              <motion.button
-                type="button"
-                onClick={() => setTeacherActiveTab('analytics')}
-                whileHover={{ scale: 1.02, y: -0.5 }}
-                whileTap={{ scale: 0.98 }}
-                className={`py-2.5 px-4 text-center text-xs font-black rounded-xl transition-all duration-150 flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer ${
-                  teacherActiveTab === 'analytics'
-                    ? 'bg-white text-slate-900 shadow-sm'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <TrendingUp className="w-4 h-4 text-emerald-600" />
-                <span>التحليلات العامة</span>
-              </motion.button>
-              <motion.button
-                type="button"
-                onClick={() => setTeacherActiveTab('notifications')}
-                whileHover={{ scale: 1.02, y: -0.5 }}
-                whileTap={{ scale: 0.98 }}
-                className={`py-2.5 px-4 text-center text-xs font-black rounded-xl transition-all duration-150 flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer ${
-                  teacherActiveTab === 'notifications'
-                    ? 'bg-white text-slate-900 shadow-sm'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <BellRing className="w-4 h-4 text-sky-600" />
-                <span>الإشعارات والتنبيهات</span>
-                {pedagogicalUnreadCount > 0 && (
-                  <span className="font-mono tabular-nums text-[11px] bg-sky-600 text-white px-1.5 py-0.5 rounded-md leading-none">
-                    {pedagogicalUnreadCount}
-                  </span>
+            {/* Guided 3-Step Teacher Workflow Bar + Compact Secondary Menu (Desktop; mobile uses 4-button bottom bar) */}
+            <div className="hidden md:flex flex-wrap items-center justify-between gap-3 bg-slate-100 p-1.5 rounded-2xl border border-slate-200 font-sans relative" dir="rtl">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {[
+                  { id: 'sessions' as const, step: '1', label: 'إطلاق ومشاركة', icon: Calendar },
+                  { id: 'monitoring' as const, step: '2', label: 'المتابعة المباشرة', icon: BarChart3 },
+                  { id: 'analytics' as const, step: '3', label: 'المجموعات والتصدير', icon: TrendingUp },
+                ].map((item) => {
+                  const Icon = item.icon;
+                  const active = teacherActiveTab === item.id;
+                  return (
+                    <motion.button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        setTeacherActiveTab(item.id);
+                        setShowMoreMenu(false);
+                      }}
+                      whileHover={{ scale: 1.01, y: -0.5 }}
+                      whileTap={{ scale: 0.99 }}
+                      className={`min-h-[42px] py-2 px-4 text-center text-xs font-black rounded-xl transition-all duration-150 flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer ${
+                        active
+                          ? 'bg-white text-slate-900 shadow-sm'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      <span
+                        className={`inline-flex items-center justify-center w-5 h-5 rounded-md font-mono text-[11px] font-black tabular-nums ${
+                          active ? 'bg-slate-900 text-white' : 'bg-slate-200/80 text-slate-600'
+                        }`}
+                      >
+                        {item.step}
+                      </span>
+                      <Icon className={`w-4 h-4 ${active ? 'text-indigo-600' : 'text-slate-500'}`} />
+                      <span>{item.label}</span>
+                    </motion.button>
+                  );
+                })}
+              </div>
+
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setShowMoreMenu((prev) => !prev)}
+                  aria-expanded={showMoreMenu}
+                  className={`min-h-[42px] py-2 px-3.5 rounded-xl text-xs font-black inline-flex items-center gap-2 whitespace-nowrap cursor-pointer transition ${
+                    showMoreMenu || ['formBank', 'resources', 'aiLab', 'notifications', 'sync'].includes(teacherActiveTab)
+                      ? 'bg-white text-slate-900 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <MoreHorizontal className="w-4 h-4" />
+                  <span>المزيد</span>
+                  {pedagogicalUnreadCount > 0 && (
+                    <span className="font-mono tabular-nums text-[11px] bg-sky-600 text-white px-1.5 py-0.5 rounded-md leading-none">
+                      {pedagogicalUnreadCount}
+                    </span>
+                  )}
+                </button>
+
+                {showMoreMenu && (
+                  <div className="absolute left-0 mt-2 w-56 rounded-2xl border border-slate-200 bg-white shadow-xl p-1.5 z-40 space-y-1 text-right">
+                    {[
+                      { id: 'aiLab' as const, label: 'مختبر الذكاء الموحد', icon: Sparkles, color: 'text-indigo-600' },
+                      { id: 'formBank' as const, label: 'بنك الاستمارات والمنشئ', icon: BookOpen, color: 'text-sky-600' },
+                      { id: 'resources' as const, label: 'المكتبة والموارد', icon: Library, color: 'text-blue-600' },
+                      { id: 'notifications' as const, label: 'الإشعارات والتنبيهات', icon: BellRing, color: 'text-sky-600', badge: pedagogicalUnreadCount },
+                      { id: 'sync' as const, label: 'المزامنة وغوغل', icon: Database, color: 'text-emerald-600' },
+                    ].map((opt) => {
+                      const OptIcon = opt.icon;
+                      const isActive = teacherActiveTab === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            setTeacherActiveTab(opt.id);
+                            setShowMoreMenu(false);
+                          }}
+                          className={`w-full min-h-[40px] px-3 py-2 rounded-xl text-xs font-extrabold flex items-center justify-between gap-2 transition cursor-pointer ${
+                            isActive ? 'bg-slate-100 text-slate-900' : 'text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          <span className="inline-flex items-center gap-2">
+                            <OptIcon className={`w-4 h-4 ${opt.color} shrink-0`} />
+                            <span>{opt.label}</span>
+                          </span>
+                          {opt.badge && opt.badge > 0 ? (
+                            <span className="font-mono tabular-nums text-[10px] bg-sky-600 text-white px-1.5 py-0.5 rounded-md">
+                              {opt.badge}
+                            </span>
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
                 )}
-              </motion.button>
-              <motion.button
-                type="button"
-                onClick={() => setTeacherActiveTab('sessions')}
-                whileHover={{ scale: 1.02, y: -0.5 }}
-                whileTap={{ scale: 0.98 }}
-                className={`py-2.5 px-4 text-center text-xs font-black rounded-xl transition-all duration-150 flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer ${
-                  teacherActiveTab === 'sessions'
-                    ? 'bg-white text-slate-900 shadow-sm'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <Calendar className="w-4 h-4 text-sky-600" />
-                <span>نظام الجلسات</span>
-              </motion.button>
-              <motion.button
-                type="button"
-                onClick={() => setTeacherActiveTab('formBank')}
-                whileHover={{ scale: 1.02, y: -0.5 }}
-                whileTap={{ scale: 0.98 }}
-                className={`py-2.5 px-4 text-center text-xs font-black rounded-xl transition-all duration-150 flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer ${
-                  teacherActiveTab === 'formBank'
-                    ? 'bg-white text-slate-900 shadow-sm'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <BookOpen className="w-4 h-4 text-sky-600" />
-                <span>بنك الاستمارات والمنشئ</span>
-              </motion.button>
-              <motion.button
-                type="button"
-                onClick={() => setTeacherActiveTab('sync')}
-                whileHover={{ scale: 1.02, y: -0.5 }}
-                whileTap={{ scale: 0.98 }}
-                className={`py-2.5 px-4 text-center text-xs font-black rounded-xl transition-all duration-150 flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer ${
-                  teacherActiveTab === 'sync'
-                    ? 'bg-white text-slate-900 shadow-sm'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <Database className="w-4 h-4 text-emerald-600" />
-                <span>المزامنة وغوغل</span>
-              </motion.button>
+              </div>
             </div>
 
             {teacherActiveTab === 'monitoring' && (
               <div className="space-y-8 animate-fade-in text-right">
                 {/* SUB-TABS SELECTOR CONTROLLERS CORES */}
-                {selectedSessionId !== 'all' && (
-                  <div className="flex flex-col sm:flex-row border border-slate-200 bg-white p-3.5 sm:p-4 rounded-2xl sm:rounded-3xl gap-3 sm:gap-4 justify-between items-start sm:items-center font-sans tracking-tight" dir="rtl">
-                    <div className="grid grid-cols-2 sm:flex items-center gap-1.5 sm:gap-2 bg-slate-100 p-1 rounded-2xl w-full sm:w-auto">
-                      <button
-                        type="button"
-                        onClick={() => setMonitoringSubTab('analytics')}
-                        className={`min-h-[44px] py-2 px-3 sm:px-4 rounded-xl text-xs font-extrabold transition-all duration-200 flex items-center justify-center gap-1.5 cursor-pointer ${
-                          monitoringSubTab === 'analytics'
-                            ? 'bg-white text-indigo-700 shadow-sm'
-                            : 'text-slate-600 hover:text-slate-900'
-                        }`}
-                      >
-                        <BarChart3 className="w-4 h-4 text-indigo-500 shrink-0" />
-                        <span className="truncate">تحليل النماذج الإحصائية</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setMonitoringSubTab('proctoring')}
-                        className={`min-h-[44px] py-2 px-3 sm:px-4 rounded-xl text-xs font-extrabold transition-all duration-200 flex items-center justify-center gap-1.5 cursor-pointer ${
-                          monitoringSubTab === 'proctoring'
-                            ? 'bg-blue-600 text-white shadow-md'
-                            : 'text-slate-600 hover:text-slate-900'
-                        }`}
-                      >
-                        <ShieldCheck className="w-4 h-4 shrink-0" />
-                        <span className="truncate">المراقبة والامتحانات</span>
-                      </button>
-                    </div>
+                <div className="flex flex-col sm:flex-row border border-slate-200 bg-white p-3.5 sm:p-4 rounded-2xl sm:rounded-3xl gap-3 sm:gap-4 justify-between items-start sm:items-center font-sans tracking-tight" dir="rtl">
+                  <div className="grid grid-cols-2 sm:flex items-center gap-1.5 sm:gap-2 bg-slate-100 p-1 rounded-2xl w-full sm:w-auto">
+                    <button
+                      type="button"
+                      onClick={() => setMonitoringSubTab('analytics')}
+                      className={`min-h-[44px] py-2 px-3 sm:px-4 rounded-xl text-xs font-extrabold transition-all duration-200 flex items-center justify-center gap-1.5 cursor-pointer ${
+                        monitoringSubTab === 'analytics'
+                          ? 'bg-white text-indigo-700 shadow-sm'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      <BarChart3 className="w-4 h-4 text-indigo-500 shrink-0" />
+                      <span className="truncate">تحليل النماذج الإحصائية</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMonitoringSubTab('proctoring')}
+                      className={`min-h-[44px] py-2 px-3 sm:px-4 rounded-xl text-xs font-extrabold transition-all duration-200 flex items-center justify-center gap-1.5 cursor-pointer ${
+                        monitoringSubTab === 'proctoring'
+                          ? 'bg-blue-600 text-white shadow-md'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      <ShieldCheck className="w-4 h-4 shrink-0" />
+                      <span className="truncate">النزاهة والمراقبة</span>
+                    </button>
+                  </div>
 
-                    {/* Quick Session Header */}
-                    {(() => {
-                      const activeSess = sessions.find(s => s.sessionId === selectedSessionId);
-                      return activeSess ? (
-                        <div className="flex flex-wrap items-center gap-2 sm:gap-3 text-right w-full sm:w-auto justify-between sm:justify-start">
-                          <span className={`text-[10px] font-black px-2.5 py-1.5 rounded-lg border leading-none ${
-                            activeSess.supervisedMode 
-                              ? 'bg-amber-100 border-amber-200 text-amber-800 font-bold'
-                              : 'bg-slate-100 border-slate-200 text-slate-500 font-semibold'
-                          }`}>
-                            {activeSess.supervisedMode ? 'الوضع التشخيصي المراقب: نشط البث' : 'الوضع التشخيصي العادي'}
+                  {/* Quick Session Header with simplified Arabic live connection status */}
+                  {(() => {
+                    const activeSess =
+                      selectedSessionId !== 'all'
+                        ? sessions.find((s) => s.sessionId === selectedSessionId) || null
+                        : null;
+                    const headerLiveStatus = resolveLiveConnectionView({
+                      isOnline: isBrowserOnline,
+                      realtimeStatus,
+                      isSyncing: isManualSyncing,
+                      isFromCache: liveSyncMeta.fromCache,
+                      isAuthoritative: liveSyncMeta.authoritative,
+                      selectedSession: activeSess,
+                    });
+                    const headerUpdatedTime = formatLastUpdatedTimeAr(liveSyncMeta.lastUpdatedAt);
+                    return (
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-right w-full sm:w-auto justify-between sm:justify-start">
+                        {activeSess && (
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-600">
+                            <span className="font-mono font-extrabold text-slate-800">
+                              {activeSess.sessionId}
+                            </span>
+                            <span aria-hidden="true" className="text-slate-300">·</span>
+                            <span className="font-semibold text-slate-600">
+                              {activeSess.supervisedMode ? 'مراقبة نشطة' : 'وضع عادي'}
+                            </span>
+                          </div>
+                        )}
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+                          <span
+                            aria-live="polite"
+                            className={`inline-flex items-center gap-1.5 font-bold ${
+                              headerLiveStatus.state === 'live'
+                                ? 'text-emerald-700'
+                                : headerLiveStatus.state === 'offline'
+                                ? 'text-rose-700'
+                                : 'text-amber-700'
+                            }`}
+                          >
+                            {headerLiveStatus.state === 'live' ? (
+                              <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
+                                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+                                <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-600" />
+                              </span>
+                            ) : headerLiveStatus.state === 'offline' ? (
+                              <WifiOff className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                            ) : headerLiveStatus.state === 'syncing' ? (
+                              <RefreshCw className="w-3.5 h-3.5 shrink-0 animate-spin" aria-hidden="true" />
+                            ) : (
+                              <Clock className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                            )}
+                            <span>{headerLiveStatus.label}</span>
                           </span>
-                          <span className="text-xs bg-slate-100 border text-slate-700 font-extrabold px-3 py-1 rounded-lg font-mono">
-                            رمز الجلسة: {activeSess.sessionId}
-                          </span>
+                          {headerUpdatedTime && (
+                            <>
+                              <span aria-hidden="true" className="text-slate-300">·</span>
+                              <span className="font-mono tabular-nums text-slate-500">
+                                آخر تحديث {headerUpdatedTime}
+                              </span>
+                            </>
+                          )}
                         </div>
-                      ) : null;
-                    })()}
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={handleManualResync}
+                            disabled={isManualSyncing}
+                            className="min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-200 hover:bg-slate-50 disabled:opacity-60 text-xs font-bold text-slate-700 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition cursor-pointer"
+                            title="إعادة تزامن الجلسة النشطة والاستجابات"
+                          >
+                            <RefreshCw className={`w-3.5 h-3.5 text-slate-500 ${isManualSyncing ? 'animate-spin' : ''}`} />
+                            <span>{isManualSyncing ? 'جاري التزامن' : 'إعادة تزامن'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={openZeroPiiProjector}
+                            className="min-h-[40px] px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-xs font-bold text-white inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition cursor-pointer"
+                            title="فتح وضع العرض داخل القسم بدون أسماء التلاميذ"
+                          >
+                            <Presentation className="w-3.5 h-3.5 text-amber-400" />
+                            <span>عرض القسم</span>
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })()}
 
-                    {/* Direct Alert Notification Bell Container */}
-                    {monitoringSubTab === 'proctoring' && (
+                  {/* Direct Alert Notification Bell Container */}
+                  {selectedSessionId !== 'all' && monitoringSubTab === 'proctoring' && (
                       <div className="relative self-end sm:self-auto">
                         <button
                           type="button"
@@ -5524,9 +6603,8 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                           )}
                         </AnimatePresence>
                       </div>
-                    )}
-                  </div>
-                )}
+                  )}
+                </div>
 
                 {monitoringSubTab === 'analytics' ? (
                   /* Existing Analytics view container */
@@ -5570,6 +6648,30 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                     </div>
                   </div>
                 </div>
+
+                {/* Aggregated Philosophical Representations Widget across Active Sessions (Recharts) */}
+                <ActiveSessionsRepresentationsWidget
+                  sessions={sessions}
+                  submissions={submissions}
+                  selectedSessionId={selectedSessionId}
+                  onSelectSession={(sid) => setSelectedSessionId(sid)}
+                  onCreateSession={() => setShowCreateSession(true)}
+                  isLoading={loading && sessions.length === 0 && submissions.length === 0}
+                  liveStatus={resolveLiveConnectionView({
+                    isOnline: isBrowserOnline,
+                    realtimeStatus,
+                    isSyncing: isManualSyncing,
+                    isFromCache: liveSyncMeta.fromCache,
+                    isAuthoritative: liveSyncMeta.authoritative,
+                    selectedSession:
+                      selectedSessionId !== 'all'
+                        ? sessions.find((s) => s.sessionId === selectedSessionId) || null
+                        : null,
+                  })}
+                  lastUpdatedAt={liveSyncMeta.lastUpdatedAt}
+                  isSyncing={isManualSyncing}
+                  onManualSync={handleManualResync}
+                />
 
                 {/* Real-time activities feed block & Cognitive Styles Progress Bars */}
                 <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 sm:gap-6 font-sans text-right" dir="rtl">
@@ -5675,7 +6777,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                         <div className="flex justify-between items-center text-xs font-bold mb-1">
                           <span className="text-red-700 inline-flex items-center gap-1.5">
                             <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                            <span>توجس وخوف معرفي</span>
+                            <span>توجس وتخوف</span>
                           </span>
                           <span className="font-mono font-bold text-slate-600 tabular-nums">{countByStyle('خوف معرفي')} ({percentageByStyle('خوف معرفي')}%)</span>
                         </div>
@@ -5732,10 +6834,33 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                         المستوى: {currentSess.level} | الشعبة: {currentSess.stream} | القسم: فوج {currentSess.classNumber} | المؤسسة: {currentSess.institution} ({currentSess.province})
                       </p>
                     </div>
-                    <span className="bg-indigo-50 border border-indigo-200 text-indigo-700 text-xs font-black px-3 py-1 rounded-xl font-mono tracking-wider font-bold">
-                      {currentSess.sessionId}
-                    </span>
+                    <div className="flex items-center gap-2">
+                      {currentSess.syncState === 'cloud_pending' && (
+                        <button
+                          type="button"
+                          onClick={() => handlePublishOrRepairSession(currentSess)}
+                          disabled={publishingSessionId === currentSess.sessionId}
+                          className="min-h-[36px] px-3 py-1 bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white rounded-xl text-[11px] font-black transition flex items-center gap-1.5 cursor-pointer"
+                        >
+                          {publishingSessionId === currentSess.sessionId ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Upload className="w-3.5 h-3.5" />
+                          )}
+                          <span>نشر وتفعيل الرمز</span>
+                        </button>
+                      )}
+                      <span className="bg-indigo-50 border border-indigo-200 text-indigo-700 text-xs font-black px-3 py-1 rounded-xl font-mono tracking-wider font-bold">
+                        {currentSess.sessionId}
+                      </span>
+                    </div>
                   </div>
+
+                  {currentSess.syncState === 'cloud_pending' && (
+                    <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs text-amber-900 font-bold flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <span>هذه الجلسة غير منشورة للتلاميذ بعد؛ لن يعمل رمزها لدى التلاميذ حتى تضغط على زر «نشر وتفعيل الرمز».</span>
+                    </div>
+                  )}
 
                   <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4">
                     {/* Copy session code */}
@@ -5893,7 +7018,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                 { name: 'تفكير نقدي', value: countByStyle('تفكير نقدي'), color: '#10b981', labelAr: 'التفكير النقدي' },
                 { name: 'فضول معرفي', value: countByStyle('فضول معرفي'), color: '#3b82f6', labelAr: 'الفضول المعرفي' },
                 { name: 'تفكير سطحي', value: countByStyle('تفكير سطحي'), color: '#fbbf24', labelAr: 'التفكير السطحي' },
-                { name: 'خوف معرفي', value: countByStyle('خوف معرفي'), color: '#ef4444', labelAr: 'الخوف المعرفي' }
+                { name: 'تخوف', value: countByStyle('خوف معرفي'), color: '#ef4444', labelAr: 'التخوف' }
               ].filter(item => item.value > 0);
 
               // Calculate average cognitive metrics for the class
@@ -5926,7 +7051,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                 { name: 'التفكير النقدي', 'المعدل %': Math.round(sumCritical / totalStudents), color: '#10b981' },
                 { name: 'الفضول المعرفي', 'المعدل %': Math.round(sumCuriosity / totalStudents), color: '#3b82f6' },
                 { name: 'التفكير السطحي', 'المعدل %': Math.round(sumShallow / totalStudents), color: '#fbbf24' },
-                { name: 'الخوف المعرفي', 'المعدل %': Math.round(sumFear / totalStudents), color: '#ef4444' }
+                { name: 'التخوف', 'المعدل %': Math.round(sumFear / totalStudents), color: '#ef4444' }
               ];
 
               const classRadarData = [
@@ -6538,7 +7663,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                       { label: 'نمط التفكير النقدي', val: percentageByStyle('تفكير نقدي'), color: 'bg-emerald-500', count: countByStyle('تفكير نقدي') },
                       { label: 'نمط الفضول المعرفي', val: percentageByStyle('فضول معرفي'), color: 'bg-blue-500', count: countByStyle('فضول معرفي') },
                       { label: 'نمط التفكير السطحي', val: percentageByStyle('تفكير سطحي'), color: 'bg-amber-400', count: countByStyle('تفكير سطحي') },
-                      { label: 'نمط الخوف المعرفي', val: percentageByStyle('خوف معرفي'), color: 'bg-red-500', count: countByStyle('خوف معرفي') }
+                      { label: 'نمط التخوف', val: percentageByStyle('خوف معرفي'), color: 'bg-red-500', count: countByStyle('خوف معرفي') }
                     ].map(bar => (
                       <div key={bar.label} className="space-y-1">
                         <div className="flex justify-between text-xs font-bold text-slate-600">
@@ -6620,7 +7745,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                               'الفضول المعرفي': pctStyle('فضول معرفي'),
                               'التسطيح الفكري': pctStyle('تفكير سطحي'),
                               'التفكير النقدي': pctStyle('تفكير نقدي'),
-                              'الخوف المعرفي': pctStyle('خوف معرفي'),
+                              'التخوف': pctStyle('خوف معرفي'),
                               totalStudents: total
                             };
                           });
@@ -6695,7 +7820,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                                 <Bar dataKey="الفضول المعرفي" fill="#3b82f6" radius={[4, 4, 0, 0]} maxBarSize={25} />
                                 <Bar dataKey="التسطيح الفكري" fill="#fbbf24" radius={[4, 4, 0, 0]} maxBarSize={25} />
                                 <Bar dataKey="التفكير النقدي" fill="#10b981" radius={[4, 4, 0, 0]} maxBarSize={25} />
-                                <Bar dataKey="الخوف المعرفي" fill="#ef4444" radius={[4, 4, 0, 0]} maxBarSize={25} />
+                                <Bar dataKey="التخوف" fill="#ef4444" radius={[4, 4, 0, 0]} maxBarSize={25} />
                               </BarChart>
                             </ResponsiveContainer>
                           );
@@ -6831,7 +7956,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                       <option value="تفكير نقدي">تفكير نقدي</option>
                       <option value="فضول معرفي">فضول معرفي</option>
                       <option value="تفكير سطحي">تفكير سطحي</option>
-                      <option value="خوف معرفي">خوف معرفي</option>
+                      <option value="خوف معرفي">تخوف</option>
                     </select>
                     <Filter className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 w-3.5 h-3.5 pointer-events-none" />
                   </div>
@@ -6914,7 +8039,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                         { id: 'تفكير نقدي', name: 'تفكير نقدي', desc: 'يقظة معرفية متوازنة وبناء حجاجي سليم', color: 'bg-emerald-500', border: 'border-emerald-200', bg: 'bg-emerald-50/30 hover:bg-emerald-50/60', dot: 'bg-emerald-500' },
                         { id: 'فضول معرفي', name: 'فضول معرفي', desc: 'شغف تساؤلي متوهج وتفكير مبادر', color: 'bg-blue-500', border: 'border-blue-200', bg: 'bg-blue-50/30 hover:bg-blue-50/60', dot: 'bg-blue-500' },
                         { id: 'تفكير سطحي', name: 'تفكير سطحي', desc: 'تسرع في إطلاق الأحكام وتبني البداهات', color: 'bg-amber-500', border: 'border-amber-200', bg: 'bg-amber-50/30 hover:bg-amber-50/60', dot: 'bg-amber-500' },
-                        { id: 'خوف معرفي', name: 'خوف معرفي', desc: 'انغلاق عقلي متردد أو تهيب من الإشكاليات', color: 'bg-red-500', border: 'border-red-200', bg: 'bg-red-50/30 hover:bg-red-50/60', dot: 'bg-red-500' }
+                        { id: 'خوف معرفي', name: 'تخوف', desc: 'انغلاق عقلي متردد أو تهيب من الإشكاليات', color: 'bg-red-500', border: 'border-red-200', bg: 'bg-red-50/30 hover:bg-red-50/60', dot: 'bg-red-500' }
                       ];
 
                       return columnsList.map(group => {
@@ -7027,7 +8152,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                                             <option value="تفكير نقدي">تفكير نقدي</option>
                                             <option value="فضول معرفي">فضول معرفي</option>
                                             <option value="تفكير سطحي">تفكير سطحي</option>
-                                            <option value="خوف معرفي">خوف معرفي</option>
+                                            <option value="خوف معرفي">تخوف</option>
                                           </select>
                                         </div>
                                       </div>
@@ -7087,12 +8212,19 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                                   })}</span>
                                 </span>
                               </div>
-                              <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-extrabold border ${classStyle.color}`}>
-                                {classStyle.badge} {classStyle.text}
-                                {isOverridden && (
-                                  <span className="text-[8px] bg-slate-900 text-white px-1 rounded mr-1">معدل</span>
+                              <div className="flex flex-col items-end gap-1">
+                                <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-extrabold border ${classStyle.color}`}>
+                                  {classStyle.badge} {classStyle.text}
+                                  {isOverridden && (
+                                    <span className="text-[8px] bg-slate-900 text-white px-1 rounded mr-1">معدل</span>
+                                  )}
+                                </span>
+                                {sub.syncState === 'cloud_pending' && (
+                                  <span className="text-[9px] bg-amber-50 border border-amber-200 text-amber-800 font-bold px-2 py-0.5 rounded-lg">
+                                    بانتظار المزامنة
+                                  </span>
                                 )}
-                              </span>
+                              </div>
                             </div>
 
                             <div className="grid grid-cols-2 gap-3 pt-3 border-t border-slate-100 text-[11px]">
@@ -7170,14 +8302,21 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
 
                             {/* Style Category */}
                             <td className="px-6 py-4">
-                              <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold border ${classStyle.color}`}>
-                                {classStyle.badge} {classStyle.text}
-                                {isOverridden && (
-                                  <span className="text-[9px] bg-slate-900 text-white px-1 py-0.5 rounded" title="معدل يدوياً من طرف الأستاذ">
-                                    مُعدّل
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold border ${classStyle.color}`}>
+                                  {classStyle.badge} {classStyle.text}
+                                  {isOverridden && (
+                                    <span className="text-[9px] bg-slate-900 text-white px-1 py-0.5 rounded" title="معدل يدوياً من طرف الأستاذ">
+                                      مُعدّل
+                                    </span>
+                                  )}
+                                </span>
+                                {sub.syncState === 'cloud_pending' && (
+                                  <span className="text-[9px] bg-amber-50 border border-amber-200 text-amber-800 font-bold px-2 py-0.5 rounded-lg">
+                                    بانتظار المزامنة
                                   </span>
                                 )}
-                              </span>
+                              </div>
                             </td>
 
                             {/* Date */}
@@ -7263,14 +8402,21 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                               })}</span>
                             </span>
                           </div>
-                          <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-extrabold border ${classStyle.color}`}>
-                            {classStyle.badge} {classStyle.text}
-                            {isOverridden && (
-                              <span className="text-[8px] bg-slate-900 text-white px-1 rounded mr-1">
-                                معدل
+                          <div className="flex flex-col items-end gap-1">
+                            <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-extrabold border ${classStyle.color}`}>
+                              {classStyle.badge} {classStyle.text}
+                              {isOverridden && (
+                                <span className="text-[8px] bg-slate-900 text-white px-1 rounded mr-1">
+                                  معدل
+                                </span>
+                              )}
+                            </span>
+                            {sub.syncState === 'cloud_pending' && (
+                              <span className="text-[9px] bg-amber-50 border border-amber-200 text-amber-800 font-bold px-2 py-0.5 rounded-lg">
+                                بانتظار المزامنة
                               </span>
                             )}
-                          </span>
+                          </div>
                         </div>
 
                         <div className="grid grid-cols-2 gap-3 pt-2 text-[11px] border-t border-slate-100">
@@ -7318,8 +8464,21 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
             </div>
                   </div>
                 ) : (
-                  /* PROCTORING SUB-TAB CONTENT SHIELDS */
+                  /* PROCTORING & INTEGRITY SUB-TAB */
                   <div className="space-y-6 animate-fade-in" dir="rtl">
+                    {/* Answer Integrity & Paste-Prevention Analytics Panel (Active for ALL sessions) */}
+                    <TeacherIntegrityPanel
+                      sessions={sessions}
+                      selectedSessionId={selectedSessionId}
+                      onSelectSessionId={(sid) => setSelectedSessionId(sid)}
+                      submissions={useSimulationData ? mockSimulationSubmissions : submissionsForSelectedSession}
+                      violationEvents={sessionViolationEvents}
+                      liveProctoringData={liveProctoringData}
+                      onInspectStudentSubmission={(sub) => openStudentDetails(sub)}
+                      onInspectTimelineProfile={openIntegrityProfileModal}
+                      onPrintCohortReport={() => triggerPrintReport('cohort')}
+                    />
+
                     {/* Header Alert card if session is not active in supervised mode */}
                     {(() => {
                       const activeSess = sessions.find(s => s.sessionId === selectedSessionId);
@@ -8133,9 +9292,15 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                                       <span className="font-mono tabular-nums font-black text-slate-800">
                                         {sess.sessionId}
                                       </span>
-                                      <span className={sess.isFrozen ? 'text-amber-700' : 'text-emerald-700'}>
-                                        {sess.isFrozen ? 'موقوفة' : 'نشطة'}
-                                      </span>
+                                      {(() => {
+                                        const lc = normalizeSessionLifecycle(sess);
+                                        const meta = SESSION_LIFECYCLE_META[lc];
+                                        return (
+                                          <span className={lc === 'active' ? 'text-emerald-700' : lc === 'frozen' ? 'text-amber-700' : 'text-slate-600'}>
+                                            {meta.shortLabelAr}
+                                          </span>
+                                        );
+                                      })()}
                                     </div>
 
                                     <h5 className="text-sm font-black text-slate-900 leading-snug line-clamp-2">
@@ -8906,6 +10071,15 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                     onNavigateToSessions={() => setTeacherActiveTab('sessions')}
                   />
 
+                  {/* Philosophical Representation Profile Groups & One-Click Department Summary */}
+                  <ProfileGroupsPanel
+                    sessions={sessions}
+                    submissions={useSimulationData ? mockSimulationSubmissions : submissionsForSelectedSession}
+                    selectedSessionId={selectedSessionId}
+                    teacherName={teacherSession?.fullName}
+                    onPrintSummary={() => triggerPrintReport('cohort')}
+                  />
+
                   {/* Multi-Class Comparison & Cognitive Obstacles Matrix */}
                   <ClassComparisonPanel
                     sessions={sessions}
@@ -8932,7 +10106,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
 
                           <button
                             type="button"
-                            onClick={() => setShowPresentationMode(false)}
+                            onClick={closeZeroPiiProjector}
                             className="md:hidden min-h-[40px] py-2 px-3 bg-rose-600 hover:bg-rose-700 text-white font-extrabold rounded-xl transition text-[11px] flex items-center gap-1.5 cursor-pointer shadow-md shrink-0"
                           >
                             <X className="w-3.5 h-3.5" />
@@ -8999,7 +10173,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
 
                           <button
                             type="button"
-                            onClick={() => setShowPresentationMode(false)}
+                            onClick={closeZeroPiiProjector}
                             className="min-h-[44px] py-2 px-4 bg-rose-600 hover:bg-rose-700 text-white font-extrabold rounded-xl transition text-[11px] flex items-center gap-2 cursor-pointer shadow-md"
                           >
                             <LogOut className="w-3.5 h-3.5" />
@@ -9023,6 +10197,46 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                             بيانات بيداغوجية مجمّعة للفئة
                           </span>
                         </div>
+
+                        {/* Strictly zero-PII scrubbed profile groups summary for live classroom projection */}
+                        {(() => {
+                          const activeProjSession =
+                            selectedSessionId !== 'all'
+                              ? sessions.find((s) => s.sessionId === selectedSessionId) || null
+                              : null;
+                          const scrubbedProj = scrubProjectorSummary(
+                            useSimulationData ? mockSimulationSubmissions : submissionsForSelectedSession,
+                            activeProjSession
+                          );
+                          return (
+                            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4 text-right tabular-nums">
+                              {scrubbedProj.groups.map((grp) => (
+                                <div
+                                  key={`proj-grp-${grp.style}`}
+                                  className="rounded-2xl border border-slate-800 bg-slate-900/90 p-4 space-y-2"
+                                >
+                                  <span className="text-[11px] font-bold text-slate-400 block">
+                                    {grp.style}
+                                  </span>
+                                  <div className="flex items-baseline justify-between gap-2 font-mono">
+                                    <span className="text-2xl font-black text-white">
+                                      {grp.percentage}%
+                                    </span>
+                                    <span className="text-xs font-bold text-slate-400">
+                                      {grp.count} مشاركة
+                                    </span>
+                                  </div>
+                                  <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                                    <div
+                                      className="h-full rounded-full"
+                                      style={{ width: `${grp.percentage}%`, backgroundColor: grp.barColor }}
+                                    />
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          );
+                        })()}
 
                         {presentationTab === 'overview' && (
                           <div className="space-y-8 animate-fade-in">
@@ -9375,13 +10589,20 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                         return (
                           <div key={sess.sessionId} className="bg-slate-50 border border-slate-200 rounded-[24px] p-4 sm:p-5 flex flex-col justify-between hover:shadow-xs transition duration-150 font-sans">
                             <div className="space-y-4">
-                              <div className="flex justify-between items-start">
+                              <div className="flex justify-between items-start gap-2">
                                 <span className="bg-indigo-50 border border-indigo-100 text-indigo-700 text-[10px] font-black px-2.5 py-1 rounded-lg font-mono">
                                   {sess.sessionId}
                                 </span>
-                                <span className="text-[10px] bg-slate-200/70 border text-slate-600 font-bold px-2 py-0.5 rounded-lg">
-                                  {sessSubmissions.length} استجابة
-                                </span>
+                                <div className="flex items-center gap-1.5 flex-wrap justify-end">
+                                  {sess.syncState === 'cloud_pending' && (
+                                    <span className="text-[10px] bg-amber-50 border border-amber-300 text-amber-800 font-black px-2 py-0.5 rounded-lg">
+                                      غير منشورة للتلاميذ بعد
+                                    </span>
+                                  )}
+                                  <span className="text-[10px] bg-slate-200/70 border text-slate-600 font-bold px-2 py-0.5 rounded-lg">
+                                    {sessSubmissions.length} استجابة
+                                  </span>
+                                </div>
                               </div>
 
                               <div>
@@ -9393,6 +10614,25 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                                   المؤسسة: {sess.institution} ({sess.province}) | فوج {sess.classNumber}
                                 </p>
                               </div>
+
+                              {sess.syncState === 'cloud_pending' && (
+                                <div className="bg-amber-50 border border-amber-200 rounded-xl p-2.5 text-[11px] text-amber-900 font-bold leading-relaxed space-y-2">
+                                  <p>هذه الجلسة محفوظة محلياً فقط، ولن يقبل رمزها عند التلاميذ قبل النشر السحابي.</p>
+                                  <button
+                                    type="button"
+                                    onClick={() => handlePublishOrRepairSession(sess)}
+                                    disabled={publishingSessionId === sess.sessionId}
+                                    className="w-full min-h-[38px] py-1.5 px-3 bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white rounded-lg text-[11px] font-black transition flex items-center justify-center gap-1.5 cursor-pointer"
+                                  >
+                                    {publishingSessionId === sess.sessionId ? (
+                                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                    ) : (
+                                      <Upload className="w-3.5 h-3.5" />
+                                    )}
+                                    <span>نشر وتفعيل الرمز للتلاميذ</span>
+                                  </button>
+                                </div>
+                              )}
                             </div>
 
                             <div className="border-t border-slate-200/60 pt-4 mt-4 space-y-2">
@@ -9420,16 +10660,28 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                               <div className="grid grid-cols-2 gap-2">
                                 <button
                                   type="button"
+                                  disabled={sess.syncState === 'cloud_pending'}
+                                  title={sess.syncState === 'cloud_pending' ? 'انشر الجلسة أولاً لتفعيل الرمز للتلاميذ' : 'نسخ رمز الصف'}
                                   onClick={() => handleCopySessionId(sess.sessionId)}
-                                  className="min-h-[42px] py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-[11px] font-black transition flex items-center justify-center gap-1 cursor-pointer"
+                                  className={`min-h-[42px] py-2 rounded-xl text-[11px] font-black transition flex items-center justify-center gap-1 ${
+                                    sess.syncState === 'cloud_pending'
+                                      ? 'bg-slate-200 text-slate-400 cursor-not-allowed'
+                                      : 'bg-slate-900 hover:bg-slate-800 text-white cursor-pointer'
+                                  }`}
                                 >
                                   <Copy className="w-3.5 h-3.5" />
                                   رمز الصف
                                 </button>
                                 <button
                                   type="button"
+                                  disabled={sess.syncState === 'cloud_pending'}
+                                  title={sess.syncState === 'cloud_pending' ? 'انشر الجلسة أولاً لتفعيل الرابط للتلاميذ' : 'نسخ رابط الدخول'}
                                   onClick={() => handleCopySessionLink(sess.sessionId)}
-                                  className="min-h-[42px] py-2 bg-indigo-100 hover:bg-indigo-200 border border-indigo-200 text-indigo-700 rounded-xl text-[11px] font-black transition flex items-center justify-center gap-1 cursor-pointer"
+                                  className={`min-h-[42px] py-2 border rounded-xl text-[11px] font-black transition flex items-center justify-center gap-1 ${
+                                    sess.syncState === 'cloud_pending'
+                                      ? 'bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed'
+                                      : 'bg-indigo-100 hover:bg-indigo-200 border-indigo-200 text-indigo-700 cursor-pointer'
+                                  }`}
                                 >
                                   <ExternalLink className="w-3.5 h-3.5" />
                                   رابط الدخول
@@ -9459,7 +10711,11 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                                 }`}
                               >
                                 <Lock className="w-3.5 h-3.5 text-slate-600" />
-                                <span>تجميد الجلسة: {sess.isFrozen ? 'مجمدة ومغلقة' : 'نشطة ومفتوحة'}</span>
+                                {(() => {
+                                  const lc = normalizeSessionLifecycle(sess);
+                                  const meta = SESSION_LIFECYCLE_META[lc];
+                                  return <span>حالة الجلسة: {meta.labelAr}</span>;
+                                })()}
                               </button>
 
                               <button
@@ -9477,10 +10733,14 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                                   setSharingSession(sess);
                                   setShowShareModal(true);
                                 }}
-                                className="w-full min-h-[44px] py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition flex items-center justify-center gap-1.5 cursor-pointer mt-1 shadow-xs"
+                                className={`w-full min-h-[44px] py-2 rounded-xl text-xs font-bold transition flex items-center justify-center gap-1.5 cursor-pointer mt-1 shadow-xs ${
+                                  sess.syncState === 'cloud_pending'
+                                    ? 'bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300'
+                                    : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                                }`}
                               >
                                 <QrCode className="w-3.5 h-3.5" />
-                                مشاركة وتوليد كود QR
+                                {sess.syncState === 'cloud_pending' ? 'معاينة ونشر كود QR' : 'مشاركة وتوليد كود QR'}
                               </button>
                             </div>
                           </div>
@@ -9495,6 +10755,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
             {teacherActiveTab === 'formBank' && teacherSession && (
               <FormBank 
                 teacherSession={teacherSession as any} 
+                sessions={sessions}
                 onSessionCreated={(newSess: any) => {
                   fetchSessions();
                   setSelectedSessionId(newSess.sessionId);
@@ -9502,6 +10763,20 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                   setTeacherActiveTab('monitoring');
                   showToast('تم نقل الاستمارة وبث الجلسة التشخيصية الحية بنجاح.');
                 }}
+              />
+            )}
+
+            {teacherActiveTab === 'resources' && (
+              <PedagogicalResourcesPanel mode="teacher" onShowToast={(msg) => showToast(msg)} />
+            )}
+
+            {teacherActiveTab === 'aiLab' && (
+              <TeacherAiLabPanel
+                sessions={sessions}
+                submissions={submissions}
+                forms={availableForms}
+                selectedSessionId={selectedSessionId}
+                onShowToast={(msg) => showToast(msg)}
               />
             )}
 
@@ -9630,7 +10905,14 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                   <div className="flex flex-wrap justify-between items-center gap-2 pb-4 sm:pb-6 border-b border-slate-100">
                     <div>
                       <span className="text-slate-400 text-[10px] uppercase font-bold block">ملف التشخيص الفلسفي للعمل التربوي</span>
-                      <h3 className="text-xl font-extrabold text-slate-800">{selectedStudent.studentName}</h3>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="text-xl font-extrabold text-slate-800">{selectedStudent.studentName}</h3>
+                        {selectedStudent.syncState === 'cloud_pending' && (
+                          <span className="text-[10px] bg-amber-50 border border-amber-200 text-amber-800 font-bold px-2.5 py-0.5 rounded-lg">
+                            بانتظار المزامنة (cloud_pending)
+                          </span>
+                        )}
+                      </div>
                       {selectedStudent.deliveryReceiptId && (
                         <p className="text-[11px] font-mono text-emerald-700 font-bold mt-1">
                           إيصال الاستلام المباشر: {selectedStudent.deliveryReceiptId} ·{' '}
@@ -10050,7 +11332,158 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                   “{selectedStudent.answers.expectSuccess}”
                 </p>
               </div>
+
+              {/* Custom Session Questions & Answers */}
+              {(() => {
+                const STANDARD_KEYS = new Set([
+                  'philosophyMeaning',
+                  'sourceOfIdea',
+                  'feelingWhenHearing',
+                  'feelingJustification',
+                  'reactionToFreedomQuestion',
+                  'selectedPhilosophicalQuestions',
+                  'valueRating',
+                  'philosophyPrimaryGoal',
+                  'debateReaction',
+                  'expectSuccess',
+                ]);
+                const rawAnswers = (selectedStudent.answers || {}) as Record<string, any>;
+                const matchedSess = sessions.find(
+                  (s) =>
+                    String(s.sessionId || '').toUpperCase().trim() ===
+                    String(selectedStudent.sessionId || selectedStudent.session_id || '').toUpperCase().trim()
+                );
+                const customQuestionLabels = new Map<string, string>();
+                (matchedSess?.questions || []).forEach((q) => {
+                  if (q?.id && !STANDARD_KEYS.has(q.id)) {
+                    customQuestionLabels.set(q.id, q.label || q.id);
+                  }
+                });
+                const customEntries = Object.entries(rawAnswers).filter(
+                  ([key, val]) =>
+                    !STANDARD_KEYS.has(key) &&
+                    val !== undefined &&
+                    val !== null &&
+                    val !== '' &&
+                    (!Array.isArray(val) || val.length > 0)
+                );
+                if (customEntries.length === 0) return null;
+
+                const formatCustomVal = (val: any): string => {
+                  if (Array.isArray(val)) return val.join(' ، ');
+                  if (typeof val === 'object') {
+                    return Object.entries(val)
+                      .map(([k, v]) => `${k}: ${String(v)}`)
+                      .join(' | ');
+                  }
+                  return String(val);
+                };
+
+                return (
+                  <div className="space-y-2 bg-indigo-50/50 p-4 rounded-xl border border-indigo-100">
+                    <h5 className="font-bold text-xs text-indigo-900 flex items-center gap-1.5">
+                      <span className="w-1.5 h-1.5 rounded-full bg-indigo-600 shrink-0" />
+                      <span>إجابات الأسئلة المخصصة المضافة ({customEntries.length})</span>
+                    </h5>
+                    <div className="space-y-2">
+                      {customEntries.map(([qid, qval]) => (
+                        <div key={qid} className="bg-white p-2.5 rounded-lg border border-indigo-100/80 space-y-1">
+                          <p className="text-[11px] font-bold text-slate-600">
+                            {customQuestionLabels.get(qid) || qid}
+                          </p>
+                          <p className="text-sm text-slate-900 leading-relaxed">
+                            {formatCustomVal(qval)}
+                          </p>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
+
+            {/* Student Integrity Summary & Chronological Timeline */}
+            {(() => {
+              const stuIntegrity = computeIntegrityAnalytics(
+                [selectedStudent],
+                sessionViolationEvents.filter(
+                  (ev) =>
+                    (!selectedStudent.sessionId || ev.sessionId === selectedStudent.sessionId) &&
+                    (!selectedStudent.studentAuthUid || ev.studentAuthUid === selectedStudent.studentAuthUid)
+                ),
+                { sessionId: selectedStudent.sessionId || 'all' }
+              ).students[0];
+
+              if (!stuIntegrity) return null;
+
+              return (
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-3 mt-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2.5">
+                    <h5 className="font-black text-xs text-slate-800 flex items-center gap-1.5">
+                      <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0" />
+                      <span>سجل النزاهة ومنع اللصق للتلميذ (استرشادي)</span>
+                    </h5>
+                    <span
+                      className={`text-[11px] font-bold px-2.5 py-0.5 rounded-md border ${
+                        stuIntegrity.reviewStatus === 'needs_review'
+                          ? 'bg-amber-50 border-amber-200 text-amber-800'
+                          : stuIntegrity.reviewStatus === 'observed'
+                          ? 'bg-sky-50 border-sky-200 text-sky-800'
+                          : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                      }`}
+                    >
+                      {getReviewStatusLabelAr(stuIntegrity.reviewStatus)}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-2.5 text-xs tabular-nums">
+                    <div className="bg-white border border-slate-200 rounded-lg p-2.5">
+                      <span className="text-[10px] text-slate-500 block">إجمالي الأحداث</span>
+                      <strong className="font-mono text-slate-900">{stuIntegrity.totalEvents}</strong>
+                    </div>
+                    <div className="bg-white border border-slate-200 rounded-lg p-2.5">
+                      <span className="text-[10px] text-slate-500 block">محاولات لصق ممنوعة</span>
+                      <strong className="font-mono text-rose-700">{stuIntegrity.blockedPasteCount}</strong>
+                    </div>
+                    <div className="bg-white border border-slate-200 rounded-lg p-2.5">
+                      <span className="text-[10px] text-slate-500 block">أحداث التركيز</span>
+                      <strong className="font-mono text-amber-700">{stuIntegrity.focusLeaveCount}</strong>
+                    </div>
+                  </div>
+
+                  {stuIntegrity.timeline.length > 0 ? (
+                    <div className="max-h-44 overflow-y-auto divide-y divide-slate-200 bg-white border border-slate-200 rounded-lg px-3">
+                      {stuIntegrity.timeline.map((ev, idx) => (
+                        <div key={`${ev.eventId}_${idx}`} className="py-2 flex items-center justify-between gap-2 text-[11px]">
+                          <div className="space-y-0.5">
+                            <p className="font-bold text-slate-800">{getViolationTypeLabelAr(ev.type)}</p>
+                            <p className="text-slate-500">{ev.summary}</p>
+                          </div>
+                          <div className="text-left shrink-0 space-y-0.5">
+                            <span className="inline-block text-[10px] font-bold px-2 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-700">
+                              {getViolationStatusLabelAr(ev.status)}
+                            </span>
+                            <p className="font-mono text-[10px] text-slate-400 tabular-nums">
+                              {ev.clientOccurredAt
+                                ? new Date(ev.clientOccurredAt).toLocaleTimeString('ar-MA')
+                                : '—'}
+                            </p>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-emerald-700 font-semibold">
+                      لم تُرصد أي محاولات لصق أو تشتت تركيز في هذه المشاركة.
+                    </p>
+                  )}
+
+                  <p className="text-[10px] text-slate-500 leading-relaxed">
+                    {NON_PUNITIVE_POLICY_NOTICE_AR}
+                  </p>
+                </div>
+              );
+            })()}
 
             {/* Teacher Notes */}
             <div className="space-y-2 pt-4 border-t border-slate-100">
@@ -10107,15 +11540,44 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
             
             {createdSession ? (
               <div className="space-y-5 text-center font-sans py-3" dir="rtl">
-                <div className="relative w-16 h-16 bg-emerald-500/10 border border-emerald-500/20 text-emerald-500 rounded-full flex items-center justify-center mx-auto scale-110 mb-4">
-                  <Check className="w-8 h-8 text-emerald-500" />
-                </div>
-                <h3 className="text-xl font-black text-emerald-600">
-                  تم بناء الجلسة التشخيصية بنجاح!
-                </h3>
-                <p className="text-xs text-slate-500 max-w-sm mx-auto leading-relaxed">
-                  تفضل بمشاركة الرمز الفريد أو رابط الدخول المباشر مع تلامذتك لمباشرة التشخيص فوراً:
-                </p>
+                {createdSession.syncState === 'cloud_pending' ? (
+                  <>
+                    <div className="relative w-16 h-16 bg-amber-500/10 border border-amber-500/20 text-amber-600 rounded-full flex items-center justify-center mx-auto scale-110 mb-4">
+                      <AlertCircle className="w-8 h-8 text-amber-600" />
+                    </div>
+                    <h3 className="text-xl font-black text-amber-700">
+                      تم حفظ الجلسة محلياً فقط (بانتظار المزامنة)
+                    </h3>
+                    <div className="bg-amber-50 border border-amber-200 rounded-2xl p-3.5 text-xs text-amber-800 font-bold leading-relaxed text-right space-y-2.5">
+                      <p>تعذر نشر هذه الجلسة سحابياً حالياً. لن يتمكن التلاميذ من الولوج بهذا الرمز من أجهزتهم حتى تتم مزامنة الجلسة ونشرها.</p>
+                      <button
+                        type="button"
+                        onClick={() => handlePublishOrRepairSession(createdSession)}
+                        disabled={publishingSessionId === createdSession.sessionId}
+                        className="w-full min-h-[40px] py-2 px-3 bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white rounded-xl text-xs font-black transition flex items-center justify-center gap-1.5 cursor-pointer"
+                      >
+                        {publishingSessionId === createdSession.sessionId ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <Upload className="w-4 h-4" />
+                        )}
+                        <span>نشر وتفعيل الرمز الآن</span>
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="relative w-16 h-16 bg-emerald-500/10 border border-emerald-500/20 text-emerald-500 rounded-full flex items-center justify-center mx-auto scale-110 mb-4">
+                      <Check className="w-8 h-8 text-emerald-500" />
+                    </div>
+                    <h3 className="text-xl font-black text-emerald-600">
+                      تم بناء الجلسة التشخيصية بنجاح!
+                    </h3>
+                    <p className="text-xs text-slate-500 max-w-sm mx-auto leading-relaxed">
+                      تفضل بمشاركة الرمز الفريد أو رابط الدخول المباشر مع تلامذتك لمباشرة التشخيص فوراً:
+                    </p>
+                  </>
+                )}
 
                 <div className="bg-slate-50 border border-slate-200 rounded-[20px] p-4 sm:p-5 space-y-4 text-right">
                   <div className="text-xs space-y-1 text-slate-700 leading-normal border-b pb-2.5">
@@ -10880,6 +12342,31 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
               <p>المؤسسة: <span className="font-bold text-slate-700">{sharingSession.institution}</span> | القسم: <span className="font-bold text-slate-700">فوج {sharingSession.classNumber}</span></p>
             </div>
 
+            {sharingSession.syncState === 'cloud_pending' && (
+              <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 mb-5 space-y-2.5 text-xs text-amber-900 font-bold">
+                <p className="flex items-center gap-1.5 text-amber-800 font-black">
+                  <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+                  <span>تحذير: هذه الجلسة غير منشورة للتلاميذ بعد</span>
+                </p>
+                <p className="leading-relaxed">
+                  لن يعمل رمز الجلسة أو رابط الدخول أو كود QR عند التلاميذ قبل نشر الجلسة وتفعيلها سحابياً.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => handlePublishOrRepairSession(sharingSession)}
+                  disabled={publishingSessionId === sharingSession.sessionId}
+                  className="w-full min-h-[42px] py-2 px-4 bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white rounded-xl text-xs font-black transition flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  {publishingSessionId === sharingSession.sessionId ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Upload className="w-4 h-4" />
+                  )}
+                  <span>نشر وتفعيل الرمز للتلاميذ الآن</span>
+                </button>
+              </div>
+            )}
+
             <div className="space-y-5">
               {/* QR Code Segment */}
               <div className="bg-white border border-slate-200 rounded-2xl p-4 flex flex-col items-center justify-center text-center">
@@ -11024,32 +12511,49 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
               </div>
 
               <div>
-                <h4 className="font-bold text-slate-700 mb-2">لائحة المخالفات السلوكية وحركات المتصفح:</h4>
+                <h4 className="font-bold text-slate-700 mb-2">التسلسل الزمني للأحداث السلوكية ومنع اللصق:</h4>
                 <div className="space-y-2 max-h-60 overflow-y-auto">
-                  {!selectedProctorStudentHistory.violations || selectedProctorStudentHistory.violations.length === 0 ? (
+                  {(!selectedProctorStudentHistory.timeline || selectedProctorStudentHistory.timeline.length === 0) &&
+                  (!selectedProctorStudentHistory.violations || selectedProctorStudentHistory.violations.length === 0) ? (
                     <div className="text-center py-6 text-emerald-700 font-semibold bg-emerald-50/50 border border-emerald-100 rounded-xl flex items-center justify-center gap-2">
                       <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                      <span>لم يتم رصد أي تلاعب أو مغادرة للمتصفح من قبل هذا التلميذ. نزاهة كاملة.</span>
+                      <span>سجل نظيف: لم يتم رصد أي محاولة لصق أو مغادرة للمتصفح.</span>
                     </div>
                   ) : (
-                    selectedProctorStudentHistory.violations.map((vi: any, idx: number) => {
+                    (selectedProctorStudentHistory.timeline && selectedProctorStudentHistory.timeline.length > 0
+                      ? selectedProctorStudentHistory.timeline
+                      : selectedProctorStudentHistory.violations
+                    ).map((vi: any, idx: number) => {
+                      const eventTime = vi.clientOccurredAt || vi.time;
+                      const eventTitle = vi.summary || vi.type;
+                      const statusLabel = vi.status ? getViolationStatusLabelAr(vi.status) : 'مرصود';
                       return (
-                        <div key={idx} className="p-3 bg-red-50/60 border border-red-100 rounded-xl space-y-1">
-                          <div className="flex justify-between font-bold text-slate-700">
-                            <span className="text-rose-700">{vi.type}</span>
-                            <span className="font-mono text-slate-500 font-semibold tabular-nums">{new Date(vi.time).toLocaleTimeString('ar-EG')}</span>
+                        <div key={idx} className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-1">
+                          <div className="flex justify-between items-center gap-2 font-bold text-slate-800">
+                            <span>{eventTitle}</span>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-700">
+                                {statusLabel}
+                              </span>
+                              <span className="font-mono text-slate-500 font-semibold tabular-nums">
+                                {eventTime ? new Date(eventTime).toLocaleTimeString('ar-MA') : '—'}
+                              </span>
+                            </div>
                           </div>
-                          <div className="flex justify-between text-[10px] text-slate-400 font-semibold tabular-nums">
+                          <div className="flex justify-between text-[10px] text-slate-500 font-semibold tabular-nums">
+                            {vi.fieldHint && (
+                              <span className="font-mono">الحقل: {vi.fieldHint}</span>
+                            )}
                             {vi.duration !== undefined && vi.duration > 0 && (
                               <span className="inline-flex items-center gap-1">
                                 <Clock className="w-3 h-3 shrink-0" />
-                                <span>غاَب عن الشاشة لمدة: {vi.duration} ثوانٍ</span>
+                                <span>مدة التشتت: {vi.duration} ثوانٍ</span>
                               </span>
                             )}
-                            {vi.count !== undefined && (
+                            {vi.count !== undefined && vi.count > 1 && (
                               <span className="inline-flex items-center gap-1">
                                 <RefreshCw className="w-3 h-3 shrink-0" />
-                                <span>عدد التكرار: {vi.count} مرات</span>
+                                <span>التكرار: {vi.count} مرات</span>
                               </span>
                             )}
                           </div>
@@ -11058,6 +12562,9 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                     })
                   )}
                 </div>
+                <p className="text-[10px] text-slate-500 mt-3 leading-relaxed">
+                  {NON_PUNITIVE_POLICY_NOTICE_AR}
+                </p>
               </div>
 
               <button
@@ -11201,32 +12708,89 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
               })}
             </div>
           ) : (
-            <div className="flex items-center gap-1 overflow-x-auto pb-safe">
-              {[
-                { id: 'monitoring', label: 'المراقبة', icon: BarChart3, activeClass: 'bg-slate-900 text-white' },
-                { id: 'analytics', label: 'التحليلات', icon: TrendingUp, activeClass: 'bg-emerald-600 text-white' },
-                { id: 'notifications', label: 'التنبيهات', icon: BellRing, activeClass: 'bg-sky-600 text-white' },
-                { id: 'sessions', label: 'الجلسات', icon: Calendar, activeClass: 'bg-slate-900 text-white' },
-                { id: 'formBank', label: 'الاستمارات', icon: BookOpen, activeClass: 'bg-slate-900 text-white' },
-                { id: 'sync', label: 'المزامنة', icon: Database, activeClass: 'bg-emerald-600 text-white' },
-              ].map((item) => {
-                const Icon = item.icon;
-                const active = teacherActiveTab === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => setTeacherActiveTab(item.id as any)}
-                    className={`flex-1 min-w-[60px] flex flex-col items-center justify-center min-h-[48px] py-1.5 px-1 rounded-xl text-[10px] font-black transition cursor-pointer relative ${
-                      active ? `${item.activeClass} shadow-sm` : 'text-slate-500 hover:bg-slate-100'
-                    }`}
-                  >
-                    <Icon className="w-4 h-4 mb-0.5" />
-                    <span className="truncate">{item.label}</span>
-                  </button>
-                );
-              })}
-            </div>
+            <>
+              <div className="grid grid-cols-4 gap-1 pb-safe">
+                {[
+                  { id: 'sessions' as const, label: '1 · إطلاق', icon: Calendar },
+                  { id: 'monitoring' as const, label: '2 · مباشر', icon: BarChart3 },
+                  { id: 'analytics' as const, label: '3 · المجموعات', icon: TrendingUp },
+                ].map((item) => {
+                  const Icon = item.icon;
+                  const active = teacherActiveTab === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        setTeacherActiveTab(item.id);
+                        setShowMoreMenu(false);
+                      }}
+                      className={`flex flex-col items-center justify-center min-h-[50px] py-1.5 px-1 rounded-xl text-[10px] font-black transition cursor-pointer ${
+                        active ? 'bg-slate-900 text-white shadow-sm' : 'text-slate-600 hover:bg-slate-100'
+                      }`}
+                    >
+                      <Icon className="w-4 h-4 mb-0.5 shrink-0" />
+                      <span className="truncate max-w-full">{item.label}</span>
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  onClick={() => setShowMoreMenu((prev) => !prev)}
+                  className={`flex flex-col items-center justify-center min-h-[50px] py-1.5 px-1 rounded-xl text-[10px] font-black transition cursor-pointer relative ${
+                    showMoreMenu || ['formBank', 'resources', 'aiLab', 'notifications', 'sync'].includes(teacherActiveTab)
+                      ? 'bg-slate-900 text-white shadow-sm'
+                      : 'text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  <MoreHorizontal className="w-4 h-4 mb-0.5 shrink-0" />
+                  <span className="truncate">المزيد</span>
+                  {pedagogicalUnreadCount > 0 && (
+                    <span className="absolute top-1 left-2 w-2 h-2 rounded-full bg-sky-500" aria-hidden="true" />
+                  )}
+                </button>
+              </div>
+
+              {showMoreMenu && (
+                <div className="fixed inset-x-0 bottom-[66px] z-50 px-3 md:hidden" dir="rtl">
+                  <div className="rounded-2xl border border-slate-200 bg-white shadow-2xl p-2 grid grid-cols-2 gap-1.5">
+                    {[
+                      { id: 'aiLab' as const, label: 'مختبر الذكاء', icon: Sparkles, color: 'text-indigo-600' },
+                      { id: 'formBank' as const, label: 'بنك الاستمارات', icon: BookOpen, color: 'text-sky-600' },
+                      { id: 'resources' as const, label: 'الموارد التربوية', icon: Library, color: 'text-blue-600' },
+                      { id: 'notifications' as const, label: 'الإشعارات', icon: BellRing, color: 'text-sky-600', badge: pedagogicalUnreadCount },
+                      { id: 'sync' as const, label: 'المزامنة', icon: Database, color: 'text-emerald-600' },
+                    ].map((opt) => {
+                      const OptIcon = opt.icon;
+                      const isActive = teacherActiveTab === opt.id;
+                      return (
+                        <button
+                          key={`mob-${opt.id}`}
+                          type="button"
+                          onClick={() => {
+                            setTeacherActiveTab(opt.id);
+                            setShowMoreMenu(false);
+                          }}
+                          className={`min-h-[48px] px-3 py-2 rounded-xl text-xs font-extrabold flex items-center justify-between gap-2 transition cursor-pointer ${
+                            isActive ? 'bg-slate-900 text-white' : 'bg-slate-50 text-slate-800 hover:bg-slate-100'
+                          }`}
+                        >
+                          <span className="inline-flex items-center gap-2 truncate">
+                            <OptIcon className={`w-4 h-4 shrink-0 ${isActive ? 'text-white' : opt.color}`} />
+                            <span className="truncate">{opt.label}</span>
+                          </span>
+                          {opt.badge && opt.badge > 0 ? (
+                            <span className="font-mono tabular-nums text-[10px] bg-sky-600 text-white px-1.5 py-0.5 rounded-md">
+                              {opt.badge}
+                            </span>
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </>
           )}
         </nav>
       )}
@@ -11246,6 +12810,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
         sessions={sessions}
         selectedSessionId={selectedSessionId}
         teacherSession={teacherSession}
+        violationEvents={sessionViolationEvents}
       />
 
       <UserTutorial

@@ -98,8 +98,14 @@ export function buildCanonicalSignaturePayload(fields: CanonicalSignatureFields)
   });
 }
 
+export interface JtiReplayEntry {
+  expiresAt: number;
+  payloadDigest?: string;
+  strictlyConsumed?: boolean;
+}
+
 export class JtiReplayCache {
-  private readonly seen = new Map<string, number>();
+  private readonly seen = new Map<string, JtiReplayEntry>();
   private readonly maxEntries: number;
 
   constructor(maxEntries = 10000) {
@@ -107,8 +113,8 @@ export class JtiReplayCache {
   }
 
   private pruneExpired(nowMs: number): void {
-    for (const [key, expiresAt] of this.seen.entries()) {
-      if (expiresAt <= nowMs) {
+    for (const [key, entry] of this.seen.entries()) {
+      if (entry.expiresAt <= nowMs) {
         this.seen.delete(key);
       }
     }
@@ -128,23 +134,60 @@ export class JtiReplayCache {
   }
 
   has(jti: string, nowMs = Date.now()): boolean {
-    const exp = this.seen.get(jti);
-    if (!exp) return false;
-    if (exp <= nowMs) {
+    const entry = this.seen.get(jti);
+    if (!entry) return false;
+    if (entry.expiresAt <= nowMs) {
       this.seen.delete(jti);
       return false;
     }
     return true;
   }
 
-  consume(jti: string, ttlMs = DEFAULT_MAX_ENVELOPE_AGE_MS, nowMs = Date.now()): boolean {
+  consume(
+    jti: string,
+    ttlMs = DEFAULT_MAX_ENVELOPE_AGE_MS,
+    nowMs = Date.now(),
+    payloadDigest?: string
+  ): boolean {
     this.pruneExpired(nowMs);
-    if (this.has(jti, nowMs)) {
-      return false;
+    const existing = this.seen.get(jti);
+    if (existing && existing.expiresAt > nowMs) {
+      if (existing.strictlyConsumed) {
+        return false;
+      }
+      if (payloadDigest && existing.payloadDigest && existing.payloadDigest !== payloadDigest) {
+        return false;
+      }
     }
-    this.seen.set(jti, nowMs + ttlMs);
+    this.seen.set(jti, {
+      expiresAt: nowMs + ttlMs,
+      ...(payloadDigest ? { payloadDigest } : {}),
+      strictlyConsumed: true,
+    });
     this.enforceMaxEntries();
     return true;
+  }
+
+  verifyOrRecordDigest(
+    jti: string,
+    payloadDigest: string,
+    ttlMs = DEFAULT_MAX_ENVELOPE_AGE_MS,
+    nowMs = Date.now()
+  ): { ok: boolean; reason?: 'jti_consumed' | 'jti_payload_mismatch' } {
+    this.pruneExpired(nowMs);
+    const existing = this.seen.get(jti);
+    if (existing && existing.expiresAt > nowMs) {
+      if (existing.strictlyConsumed) {
+        return { ok: false, reason: 'jti_consumed' };
+      }
+      if (existing.payloadDigest !== payloadDigest) {
+        return { ok: false, reason: 'jti_payload_mismatch' };
+      }
+      return { ok: true };
+    }
+    this.seen.set(jti, { expiresAt: nowMs + ttlMs, payloadDigest, strictlyConsumed: false });
+    this.enforceMaxEntries();
+    return { ok: true };
   }
 
   clear(): void {
@@ -381,9 +424,9 @@ export function verifyAnalysisEnvelope(params: {
   }
 
   const cache = params.replayCache || defaultJtiReplayCache;
-  const consume = params.consumeReplayNonce !== false;
-  if (consume) {
-    const fresh = cache.consume(envelope.jti, maxAgeMs, nowMs);
+  const payloadDigest = computeSha256Hex(`${canonicalPayload}|${origin}`);
+  if (params.consumeReplayNonce === true) {
+    const fresh = cache.consume(envelope.jti, maxAgeMs, nowMs, payloadDigest);
     if (!fresh) {
       return {
         valid: false,
@@ -400,21 +443,27 @@ export function verifyAnalysisEnvelope(params: {
         replayed: true,
       };
     }
-  } else if (cache.has(envelope.jti, nowMs)) {
-    return {
-      valid: false,
-      signatureIntegrity: 'replayed',
-      analysisOrigin: origin,
-      reason: 'معرّف التوقيع (jti) مستهلك مسبقاً.',
-      contentTruthNote: CONTENT_TRUTH_DISCLAIMER,
-      checkedAt,
-      submissionId: envelope.submissionId,
-      sessionId: envelope.sessionId,
-      studentAuthUid: envelope.studentAuthUid,
-      answersHashMatch: true,
-      analysisHashMatch: true,
-      replayed: true,
-    };
+  } else {
+    const check = cache.verifyOrRecordDigest(envelope.jti, payloadDigest, maxAgeMs, nowMs);
+    if (!check.ok) {
+      return {
+        valid: false,
+        signatureIntegrity: 'replayed',
+        analysisOrigin: origin,
+        reason:
+          check.reason === 'jti_payload_mismatch'
+            ? 'تم رفض إعادة استخدام معرّف jti مع حمولة مختلفة عن التوقيع الأصلي.'
+            : 'معرّف التوقيع (jti) مستهلك مسبقاً.',
+        contentTruthNote: CONTENT_TRUTH_DISCLAIMER,
+        checkedAt,
+        submissionId: envelope.submissionId,
+        sessionId: envelope.sessionId,
+        studentAuthUid: envelope.studentAuthUid,
+        answersHashMatch: true,
+        analysisHashMatch: true,
+        replayed: true,
+      };
+    }
   }
 
   return {

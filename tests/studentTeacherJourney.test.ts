@@ -1,6 +1,11 @@
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
+ *
+ * Scope Notice: This integration test verifies LEGACY local-JSON Express routes
+ * (isolated to a temporary directory via PHILOSCAN_DATA_DIR) paired with
+ * Option (A) SignedAnalysisEnvelope cryptographic signing — NOT Render Stateless
+ * Firestore persistence.
  */
 
 import test from 'node:test';
@@ -96,6 +101,49 @@ test.before(async () => {
       return { exists: false, isDisabled: false };
     },
     checkAdminActive: async () => false,
+    fetchFirestoreDoc: async (docPath: string) => {
+      if (docPath === 'publicSessions/E2E101') {
+        return {
+          ok: true,
+          status: 200,
+          data: {
+            sessionId: 'E2E101',
+            ownerRef: 'own_e2e101000000000000000000000000',
+            isActive: true,
+          },
+        };
+      }
+      const sessionsRaw = fs.readFileSync(path.join(tempDataDir, 'sessions.json'), 'utf8');
+      const sessionsList = JSON.parse(sessionsRaw || '[]') as Array<Record<string, any>>;
+      if (docPath.startsWith('publicSessions/')) {
+        const sid = docPath.slice('publicSessions/'.length).toUpperCase();
+        const found = sessionsList.find((s) => String(s.sessionId || '').toUpperCase() === sid);
+        if (found) {
+          return {
+            ok: true,
+            status: 200,
+            data: {
+              sessionId: found.sessionId,
+              ownerRef: found.ownerRef || 'own_e2e000000000000000000000000001',
+              isActive: found.isActive !== false,
+            },
+          };
+        }
+      }
+      if (docPath.startsWith('sessions/')) {
+        const sid = docPath.slice('sessions/'.length).toUpperCase();
+        const found = sessionsList.find((s) => String(s.sessionId || '').toUpperCase() === sid);
+        if (found) return { ok: true, status: 200, data: found };
+      }
+      if (docPath.startsWith('submissions/')) {
+        const subId = docPath.slice('submissions/'.length);
+        const subsRaw = fs.readFileSync(path.join(tempDataDir, 'submissions.json'), 'utf8');
+        const subsList = JSON.parse(subsRaw || '[]') as Array<Record<string, any>>;
+        const found = subsList.find((s) => s.id === subId);
+        if (found) return { ok: true, status: 200, data: found };
+      }
+      return { ok: false, status: 404 };
+    },
   });
 
   await new Promise<void>((resolve) => {
@@ -113,7 +161,7 @@ test.after(async () => {
   fs.rmSync(tempDataDir, { recursive: true, force: true });
 });
 
-test('E2E Student-to-Teacher Journey: Form Publish -> Session Lookup -> Student Submit -> SignedAnalysisEnvelope -> Teacher Verification (Option A)', async () => {
+test('Legacy Local-JSON Express Journey + Option (A) Signing (Not Render Stateless): Form Publish -> Session Lookup -> Student Submit -> Idempotent Teacher Verification', async () => {
   // Step 1: Teacher publishes a custom diagnostic form
   const formId = 'FRM_E2E_01';
   const createFormResp = await fetch(`${baseUrl}/api/forms`, {
@@ -246,27 +294,28 @@ test('E2E Student-to-Teacher Journey: Form Publish -> Session Lookup -> Student 
   assert.equal('trustedAnalysis' in fetched, false);
   assert.equal('analysisStatus' in fetched, false);
 
-  const verifyResp = await fetch(
-    `${baseUrl}/api/submissions/${encodeURIComponent(fetched.id)}/verify-analysis`,
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${TEACHER_TOKEN}`,
-      },
-      body: JSON.stringify({
-        submission: fetched,
-        consumeReplayNonce: true,
-      }),
-    }
-  );
-  assert.equal(verifyResp.status, 200);
-  const verifyJson = (await verifyResp.json()) as any;
-  assert.equal(verifyJson.valid, true);
-  assert.equal(verifyJson.signatureIntegrity, 'valid');
-  assert.equal(verifyJson.answersHashMatch, true);
-  assert.equal(verifyJson.analysisHashMatch, true);
-  assert.ok(verifyJson.contentTruthNote);
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const verifyResp = await fetch(
+      `${baseUrl}/api/submissions/${encodeURIComponent(fetched.id)}/verify-analysis`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${TEACHER_TOKEN}`,
+        },
+        body: JSON.stringify({
+          submission: fetched,
+        }),
+      }
+    );
+    assert.equal(verifyResp.status, 200, `Idempotent verify call #${attempt} should return 200`);
+    const verifyJson = (await verifyResp.json()) as any;
+    assert.equal(verifyJson.valid, true);
+    assert.equal(verifyJson.signatureIntegrity, 'valid');
+    assert.equal(verifyJson.answersHashMatch, true);
+    assert.equal(verifyJson.analysisHashMatch, true);
+    assert.ok(verifyJson.contentTruthNote);
+  }
 });
 
 test('Middleware order enforces per-UID aiRateLimiter quota on /api/submissions/analyze-public after student auth', async () => {

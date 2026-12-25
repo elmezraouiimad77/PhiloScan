@@ -53,6 +53,7 @@
         "supervisedMode": { "type": "boolean" },
         "formId": { "type": "string", "maxLength": 120 },
         "formTitle": { "type": "string", "maxLength": 200 },
+        "questions": { "type": "array", "maxItems": 100 },
         "customWeights": { "type": "object" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -61,7 +62,7 @@
     },
     "PublicSession": {
       "title": "Public Session Lookup",
-      "description": "Minimal public session metadata for students without teacherId, teacherEmail, or customWeights",
+      "description": "Minimal public session metadata and sanitized questions for students without teacherId, teacherEmail, or customWeights",
       "type": "object",
       "properties": {
         "sessionId": { "type": "string", "maxLength": 128 },
@@ -77,6 +78,7 @@
         "supervisedMode": { "type": "boolean" },
         "formId": { "type": "string", "maxLength": 120 },
         "formTitle": { "type": "string", "maxLength": 200 },
+        "questions": { "type": "array", "maxItems": 100 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -110,16 +112,24 @@
       "required": ["sessionId", "studentAuthUid", "status", "lastHeartbeatAt"]
     },
     "ViolationEvent": {
-      "title": "Advisory Proctoring Violation Event",
+      "title": "Advisory Proctoring & Answer Integrity Event",
       "description": "Append-only advisory integrity event keyed by {studentAuthUid}_{seq}",
       "type": "object",
       "properties": {
+        "eventId": { "type": "string", "maxLength": 160 },
         "seq": { "type": "integer", "minimum": 1, "maximum": 50 },
         "studentAuthUid": { "type": "string", "maxLength": 128 },
         "sessionId": { "type": "string", "maxLength": 128 },
-        "type": { "type": "string", "enum": ["tab_switch", "window_blur", "fullscreen_exit", "copy_paste", "idle_timeout", "devtools_suspect", "focus_lost", "other"] },
+        "submissionId": { "type": "string", "maxLength": 200 },
+        "type": { "type": "string", "enum": ["paste_attempt", "paste_shortcut", "paste_context_menu", "drag_drop_attempt", "tab_switch", "window_blur", "focus_lost", "fullscreen_exit", "copy_attempt", "copy_paste", "devtools_suspect", "idle_timeout", "multi_tab", "page_reload", "other"] },
+        "category": { "type": "string", "enum": ["paste", "focus", "environment", "shortcut"] },
+        "status": { "type": "string", "enum": ["blocked", "observed", "needs_review"] },
+        "outcome": { "type": "string", "enum": ["prevented", "logged", "flagged_for_review"] },
+        "summary": { "type": "string", "maxLength": 240 },
+        "fieldHint": { "type": "string", "maxLength": 64 },
         "details": { "type": "string", "maxLength": 400 },
         "advisoryOnly": { "type": "boolean" },
+        "clientOccurredAt": { "type": "string", "format": "date-time", "maxLength": 40 },
         "occurredAt": { "type": "string", "format": "date-time" }
       },
       "required": ["seq", "studentAuthUid", "sessionId", "type", "occurredAt"]
@@ -143,13 +153,20 @@
         "overriddenClassification": { "type": "string", "maxLength": 100 },
         "deliveryReceiptId": { "type": "string", "maxLength": 64 },
         "deliveredAt": { "type": "string", "format": "date-time" },
+        "deliveryChannel": { "type": "string", "enum": ["realtime_direct", "offline_requeued", "standard_api"] },
         "reliabilityIndex": { "type": "integer", "minimum": 0, "maximum": 100 },
+        "violations": { "type": "array", "maxItems": 50 },
+        "integritySummary": { "type": "object" },
+        "proctoringAdvisory": { "type": "boolean" },
+        "signatureIntegrity": { "type": "string", "maxLength": 40 },
+        "sessionTitle": { "type": "string", "maxLength": 200 },
         "institution": { "type": "string", "maxLength": 200 },
         "level": { "type": "string", "maxLength": 100 },
         "stream": { "type": "string", "maxLength": 100 },
         "classNumber": { "type": "string", "maxLength": 40 },
         "submittedAt": { "type": "string", "format": "date-time" },
-        "cloudSyncedAt": { "type": "string", "format": "date-time" }
+        "cloudSyncedAt": { "type": "string", "format": "date-time" },
+        "localUpdatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["studentName", "studentAuthUid", "answers", "analysis", "sessionId", "ownerRef", "submittedAt"]
     },
@@ -159,12 +176,19 @@
       "properties": {
         "formId": { "type": "string", "maxLength": 128 },
         "title": { "type": "string", "maxLength": 200 },
-        "description": { "type": "string", "maxLength": 1000 },
+        "description": { "type": "string", "maxLength": 2000 },
         "teacherId": { "type": "string", "maxLength": 128 },
         "teacherEmail": { "type": "string", "maxLength": 200 },
-        "questions": { "type": "array" },
+        "questions": { "type": "array", "maxItems": 100 },
         "status": { "type": "string", "enum": ["saved", "published", "ready"] },
         "isTemplate": { "type": "boolean" },
+        "level": { "type": "string", "maxLength": 100 },
+        "stream": { "type": "string", "maxLength": 100 },
+        "classNumber": { "type": "string", "maxLength": 40 },
+        "lessonTopic": { "type": "string", "maxLength": 200 },
+        "pedagogicalGoal": { "type": "string", "maxLength": 1000 },
+        "aim": { "type": "string", "maxLength": 1000 },
+        "measuredIndicators": { "type": "array", "maxItems": 20 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -264,6 +288,26 @@
         "createdAt": { "type": "string", "format": "date-time", "maxLength": 40 }
       },
       "required": ["id", "teacherId", "teacherEmail", "title", "indicatorType", "indicatorLabel", "category", "sessionId", "sessionTitle", "classNameLabel", "gradeLevel", "summary", "priority", "recommendation", "reportPath", "isRead", "createdAt"]
+    },
+    "PedagogicalResource": {
+      "title": "Pedagogical Resource or Article",
+      "description": "Admin-managed philosophical reference document or pedagogical article readable by active teachers",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "kind": { "type": "string", "enum": ["resource", "article"] },
+        "title": { "type": "string", "maxLength": 200 },
+        "subtitle": { "type": "string", "maxLength": 240 },
+        "targetLevel": { "type": "string", "maxLength": 120 },
+        "summary": { "type": "string", "maxLength": 3000 },
+        "resourceUrl": { "type": "string", "maxLength": 500 },
+        "status": { "type": "string", "enum": ["published", "archived"] },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdByName": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time", "maxLength": 40 },
+        "updatedAt": { "type": "string", "format": "date-time", "maxLength": 40 }
+      },
+      "required": ["id", "kind", "title", "subtitle", "targetLevel", "summary", "status", "createdByUid", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -326,6 +370,10 @@
     "/users/{teacherId}/notifications/{notificationId}": {
       "schema": "PedagogicalNotification",
       "description": "Pedagogical notifications stream per teacher"
+    },
+    "/pedagogicalResources/{resourceId}": {
+      "schema": "PedagogicalResource",
+      "description": "Published philosophical resources and pedagogical articles managed by admins"
     }
   }
 }

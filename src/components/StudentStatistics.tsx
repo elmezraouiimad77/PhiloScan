@@ -201,8 +201,8 @@ const CONCEPT_CATEGORIES: Record<PhilosophicalConceptKey, ConceptCategoryDefinit
     },
     {
       key: 'خوف معرفي',
-      label: 'خوف معرفي',
-      shortLabel: 'خوف معرفي',
+      label: 'تخوف',
+      shortLabel: 'تخوف',
       color: '#dc2626',
       description: 'توجس وتردد أمام الأسئلة المفتوحة والنقاش الفلسفي الصفي',
     },
@@ -386,9 +386,11 @@ export const StudentStatistics: React.FC<StudentStatisticsProps> = ({
   const sessionFilteredSubmissions = useMemo(() => {
     if (useSimulationData) return simulationSubmissions;
     if (selectedSessionId === 'all') return submissions;
-    return submissions.filter(
-      (sub) => sub.session_id === selectedSessionId || sub.sessionId === selectedSessionId
-    );
+    const normalizedSelected = String(selectedSessionId || '').toUpperCase().trim();
+    return submissions.filter((sub) => {
+      const subSid = String(sub.sessionId || sub.session_id || '').toUpperCase().trim();
+      return subSid === normalizedSelected;
+    });
   }, [submissions, simulationSubmissions, selectedSessionId, useSimulationData]);
 
   const bucketData: ChartBucketItem[] = useMemo(() => {

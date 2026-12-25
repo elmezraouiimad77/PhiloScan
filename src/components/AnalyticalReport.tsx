@@ -36,9 +36,11 @@ import {
   PieChart as PieChartIcon,
   CheckCircle2,
   Loader2,
+  FileSpreadsheet,
 } from 'lucide-react';
 import { auth, getTeacherRequestHeaders } from '../lib/firebase';
 import { subscribeSessionSubmissionsFirestore } from '../lib/firestoreSync';
+import { exportSubmissionsToCsv } from '../lib/csvExport';
 import { AnalysisVerificationResponse, DiagnosticSession, StudentSubmission, ThinkingStyle } from '../types';
 
 interface AnalyticalReportProps {
@@ -83,7 +85,7 @@ const THINKING_STYLE_META: Record<
   'خوف معرفي': {
     color: '#DC2626',
     badgeClass: 'bg-rose-50 text-rose-800 border-rose-200',
-    shortLabel: 'خوف',
+    shortLabel: 'تخوف',
     interventionHint: 'تبسيط المداخل المفاهيمية وإزالة التوتر تجاه الخطأ والتقويم الكتابي.',
   },
 };
@@ -172,6 +174,11 @@ export default function AnalyticalReport({
     [fallbackSubmissions, activeSessionId]
   );
 
+  const knownSessionIdsKey = useMemo(
+    () => sessions.filter((s) => s.syncState === 'synced' && s.sessionId).map((s) => s.sessionId).join(','),
+    [sessions]
+  );
+
   useEffect(() => {
     if (useSimulationData) {
       setCloudSubmissions([]);
@@ -206,11 +213,12 @@ export default function AnalyticalReport({
         setIsLoading(false);
         setFirestoreError(errMessage);
         setDataSource('local');
-      }
+      },
+      { sessionIds: sessions.filter((s) => s.syncState === 'synced' && s.sessionId).map((s) => s.sessionId) }
     );
 
     return () => unsubscribe();
-  }, [activeSessionId, useSimulationData, refreshNonce, scopedFallback.length]);
+  }, [activeSessionId, useSimulationData, refreshNonce, scopedFallback.length, knownSessionIdsKey]);
 
   const mergedSubmissions = useMemo(() => {
     if (useSimulationData) return scopedFallback;
@@ -487,6 +495,21 @@ export default function AnalyticalReport({
           >
             <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
             <span>تحديث</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={filteredRows.length === 0}
+            onClick={() =>
+              exportSubmissionsToCsv(
+                filteredRows,
+                `philoscan_${activeSessionId === 'all' ? 'all_sessions' : activeSessionId}_${new Date().toISOString().slice(0, 10)}.csv`
+              )
+            }
+            className="min-h-[40px] px-3.5 py-2 bg-white hover:bg-slate-50 border border-slate-200 disabled:opacity-50 text-slate-800 text-xs font-bold rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600" />
+            <span>تصدير Excel (CSV)</span>
           </button>
 
           <button
@@ -846,7 +869,7 @@ export default function AnalyticalReport({
                             : 'text-slate-600 hover:text-slate-900'
                         }`}
                       >
-                        {opt === 'all' ? 'الكل' : opt}
+                        {opt === 'all' ? 'الكل' : opt === 'خوف معرفي' ? 'تخوف' : opt}
                       </button>
                     )
                   )}

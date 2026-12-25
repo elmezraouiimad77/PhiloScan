@@ -5,7 +5,14 @@
 
 import React from 'react';
 import { createPortal } from 'react-dom';
-import { DiagnosticSession, StudentSubmission, TeacherSession } from '../types';
+import { DiagnosticSession, StudentSubmission, TeacherSession, ViolationEventRecord } from '../types';
+import {
+  NON_PUNITIVE_POLICY_NOTICE_AR,
+  computeIntegrityAnalytics,
+  getReviewStatusLabelAr,
+  getViolationStatusLabelAr,
+  getViolationTypeLabelAr,
+} from '../lib/answerIntegrity';
 
 interface PrintReportPortalProps {
   mode: 'student' | 'cohort' | null;
@@ -14,6 +21,7 @@ interface PrintReportPortalProps {
   sessions: DiagnosticSession[];
   selectedSessionId: string;
   teacherSession: TeacherSession | null;
+  violationEvents?: ViolationEventRecord[];
 }
 
 export const PrintReportPortal: React.FC<PrintReportPortalProps> = ({
@@ -23,8 +31,28 @@ export const PrintReportPortal: React.FC<PrintReportPortalProps> = ({
   sessions,
   selectedSessionId,
   teacherSession,
+  violationEvents = [],
 }) => {
   if (!mode || typeof document === 'undefined') return null;
+
+  const studentIntegrity = student
+    ? computeIntegrityAnalytics(
+        [student],
+        violationEvents.filter(
+          (ev) =>
+            (!student.sessionId || ev.sessionId === student.sessionId) &&
+            (!student.studentAuthUid || ev.studentAuthUid === student.studentAuthUid)
+        ),
+        { sessionId: student.sessionId || 'all' }
+      ).students[0]
+    : undefined;
+
+  const cohortIntegrity =
+    mode === 'cohort'
+      ? computeIntegrityAnalytics(submissions, violationEvents, {
+          sessionId: selectedSessionId,
+        })
+      : null;
 
   const activeSession =
     selectedSessionId !== 'all'
@@ -228,6 +256,61 @@ export const PrintReportPortal: React.FC<PrintReportPortalProps> = ({
               <p className="text-xs text-slate-700 whitespace-pre-line">{student.teacherNotes}</p>
             </div>
           )}
+
+          {/* Student Integrity Timeline Section (Non-Punitive) */}
+          {studentIntegrity && (
+            <div className="border border-slate-300 rounded-xl p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2">
+                <h2 className="text-sm font-black text-slate-900">تقرير النزاهة ومنع اللصق (استرشادي)</h2>
+                <span className="text-xs font-bold text-slate-800 border border-slate-300 rounded px-2 py-0.5">
+                  الحالة: {getReviewStatusLabelAr(studentIntegrity.reviewStatus)}
+                </span>
+              </div>
+              <div className="grid grid-cols-3 gap-3 text-xs tabular-nums">
+                <div className="border border-slate-200 rounded-lg p-2">
+                  <span className="text-slate-500 block">إجمالي الأحداث</span>
+                  <strong className="font-mono">{studentIntegrity.totalEvents}</strong>
+                </div>
+                <div className="border border-slate-200 rounded-lg p-2">
+                  <span className="text-slate-500 block">محاولات لصق ممنوعة</span>
+                  <strong className="font-mono">{studentIntegrity.blockedPasteCount}</strong>
+                </div>
+                <div className="border border-slate-200 rounded-lg p-2">
+                  <span className="text-slate-500 block">أحداث التركيز والتبويب</span>
+                  <strong className="font-mono">{studentIntegrity.focusLeaveCount}</strong>
+                </div>
+              </div>
+              {studentIntegrity.timeline.length > 0 ? (
+                <table className="w-full border-collapse border border-slate-300 text-xs">
+                  <thead>
+                    <tr className="bg-slate-100">
+                      <th className="border border-slate-300 p-1.5 text-right">الوقت</th>
+                      <th className="border border-slate-300 p-1.5 text-right">الحدث</th>
+                      <th className="border border-slate-300 p-1.5 text-center">الحالة</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {studentIntegrity.timeline.slice(0, 30).map((ev, idx) => (
+                      <tr key={idx}>
+                        <td className="border border-slate-300 p-1.5 font-mono tabular-nums">
+                          {ev.clientOccurredAt ? new Date(ev.clientOccurredAt).toLocaleTimeString('ar-MA') : '—'}
+                        </td>
+                        <td className="border border-slate-300 p-1.5">
+                          {getViolationTypeLabelAr(ev.type)} — {ev.summary}
+                        </td>
+                        <td className="border border-slate-300 p-1.5 text-center">
+                          {getViolationStatusLabelAr(ev.status)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              ) : (
+                <p className="text-xs text-slate-600">سجل نظيف: لم تُرصد أي محاولات لصق أو تشتت تركيز.</p>
+              )}
+              <p className="text-[11px] text-slate-500">{NON_PUNITIVE_POLICY_NOTICE_AR}</p>
+            </div>
+          )}
         </div>
       )}
 
@@ -241,7 +324,10 @@ export const PrintReportPortal: React.FC<PrintReportPortalProps> = ({
             const styleCounts = {
               critical: submissions.filter((s) => (s.overriddenClassification || s.analysis?.classification) === 'تفكير نقدي').length,
               curiosity: submissions.filter((s) => (s.overriddenClassification || s.analysis?.classification) === 'فضول معرفي').length,
-              fear: submissions.filter((s) => (s.overriddenClassification || s.analysis?.classification) === 'خوف معرفي').length,
+              fear: submissions.filter((s) => {
+                const c = s.overriddenClassification || s.analysis?.classification;
+                return c === 'خوف معرفي' || (c as string) === 'تخوف';
+              }).length,
               shallow: submissions.filter((s) => (s.overriddenClassification || s.analysis?.classification) === 'تفكير سطحي').length,
             };
 
@@ -261,7 +347,7 @@ export const PrintReportPortal: React.FC<PrintReportPortalProps> = ({
                     <strong className="text-lg font-black font-mono">{avg((s) => s.analysis?.metrics?.cognitiveCuriosity || 0)}%</strong>
                   </div>
                   <div className="border border-slate-300 rounded-xl p-3">
-                    <span className="text-[11px] text-slate-500 block">متوسط الخوف</span>
+                    <span className="text-[11px] text-slate-500 block">متوسط التخوف</span>
                     <strong className="text-lg font-black font-mono">{avg((s) => s.analysis?.metrics?.cognitiveFear || 0)}%</strong>
                   </div>
                   <div className="border border-slate-300 rounded-xl p-3">
@@ -275,7 +361,7 @@ export const PrintReportPortal: React.FC<PrintReportPortalProps> = ({
                 <div className="grid grid-cols-4 gap-3 text-xs tabular-nums">
                   <div className="border border-slate-200 rounded-lg p-3">تفكير نقدي: <strong>{styleCounts.critical}</strong></div>
                   <div className="border border-slate-200 rounded-lg p-3">فضول معرفي: <strong>{styleCounts.curiosity}</strong></div>
-                  <div className="border border-slate-200 rounded-lg p-3">خوف معرفي: <strong>{styleCounts.fear}</strong></div>
+                  <div className="border border-slate-200 rounded-lg p-3">تخوف: <strong>{styleCounts.fear}</strong></div>
                   <div className="border border-slate-200 rounded-lg p-3">تفكير سطحي: <strong>{styleCounts.shallow}</strong></div>
                 </div>
 
@@ -320,6 +406,142 @@ export const PrintReportPortal: React.FC<PrintReportPortalProps> = ({
                     </tbody>
                   </table>
                 </div>
+
+                {/* Cross-class comparison summary when multiple classes/sessions are included */}
+                {(() => {
+                  const classMap = new Map<string, { title: string; subs: StudentSubmission[] }>();
+                  submissions.forEach((s) => {
+                    const sid = String(s.sessionId || s.session_id || 'DEFAULT').toUpperCase();
+                    if (!classMap.has(sid)) {
+                      const matchedSess = sessions.find((xs) => xs.sessionId.toUpperCase() === sid);
+                      classMap.set(sid, {
+                        title: matchedSess ? `${matchedSess.title} (قسم ${matchedSess.classNumber})` : sid,
+                        subs: [],
+                      });
+                    }
+                    classMap.get(sid)!.subs.push(s);
+                  });
+                  const classRows = Array.from(classMap.entries());
+                  if (classRows.length <= 1) return null;
+                  const rowAvg = (arr: StudentSubmission[], fn: (x: StudentSubmission) => number) =>
+                    arr.length > 0 ? Math.round(arr.reduce((a, x) => a + fn(x), 0) / arr.length) : 0;
+
+                  return (
+                    <div>
+                      <h2 className="text-sm font-black text-slate-900 mb-2">مقارنة الفصول الدراسية</h2>
+                      <table className="w-full border-collapse border border-slate-300 text-xs tabular-nums">
+                        <thead>
+                          <tr className="bg-slate-100">
+                            <th className="border border-slate-300 p-2 text-right">الجلسة / الفصل</th>
+                            <th className="border border-slate-300 p-2 text-center">المشاركون</th>
+                            <th className="border border-slate-300 p-2 text-center">النقدي</th>
+                            <th className="border border-slate-300 p-2 text-center">الفضول</th>
+                            <th className="border border-slate-300 p-2 text-center">الخوف</th>
+                            <th className="border border-slate-300 p-2 text-center">المصداقية</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {classRows.map(([sid, grp]) => (
+                            <tr key={sid}>
+                              <td className="border border-slate-300 p-2 font-bold">
+                                {grp.title} <span className="font-mono text-[10px] text-slate-500">({sid})</span>
+                              </td>
+                              <td className="border border-slate-300 p-2 text-center font-mono">{grp.subs.length}</td>
+                              <td className="border border-slate-300 p-2 text-center font-mono">
+                                {rowAvg(grp.subs, (x) => x.analysis?.metrics?.criticalThinking || 0)}%
+                              </td>
+                              <td className="border border-slate-300 p-2 text-center font-mono">
+                                {rowAvg(grp.subs, (x) => x.analysis?.metrics?.cognitiveCuriosity || 0)}%
+                              </td>
+                              <td className="border border-slate-300 p-2 text-center font-mono">
+                                {rowAvg(grp.subs, (x) => x.analysis?.metrics?.cognitiveFear || 0)}%
+                              </td>
+                              <td className="border border-slate-300 p-2 text-center font-mono">
+                                {rowAvg(grp.subs, (x) => x.analysis?.credibilityAssessment?.overallScore ?? x.reliabilityIndex ?? 100)}%
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  );
+                })()}
+
+                {/* Custom session questions summary when activeSession defines questions */}
+                {activeSession?.questions && activeSession.questions.length > 0 && (
+                  <div>
+                    <h2 className="text-sm font-black text-slate-900 mb-2">ملخص إجابات الأسئلة المخصصة</h2>
+                    <table className="w-full border-collapse border border-slate-300 text-xs">
+                      <thead>
+                        <tr className="bg-slate-100">
+                          <th className="border border-slate-300 p-2 text-right">السؤال المخصص</th>
+                          <th className="border border-slate-300 p-2 text-center">نسبة التجاوب</th>
+                          <th className="border border-slate-300 p-2 text-right">عينة من الإجابات</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {activeSession.questions.map((q) => {
+                          const vals = submissions
+                            .map((s) => {
+                              const raw = s.answers?.[q.id] ?? s.responses?.[q.id];
+                              if (Array.isArray(raw)) return raw.join('، ');
+                              if (raw && typeof raw === 'object') return JSON.stringify(raw);
+                              return raw !== undefined && raw !== null ? String(raw).trim() : '';
+                            })
+                            .filter(Boolean);
+                          return (
+                            <tr key={q.id}>
+                              <td className="border border-slate-300 p-2 font-bold">{q.label}</td>
+                              <td className="border border-slate-300 p-2 text-center font-mono tabular-nums">
+                                {vals.length} / {n}
+                              </td>
+                              <td className="border border-slate-300 p-2 text-slate-700">
+                                {vals.length > 0 ? vals.slice(0, 3).join(' · ') : 'لا توجد إجابات مسجلة'}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {cohortIntegrity && (
+                  <div className="border border-slate-300 rounded-xl p-4 space-y-3">
+                    <h2 className="text-sm font-black text-slate-900">
+                      ملخص النزاهة البيداغوجية ومنع اللصق للفوج
+                    </h2>
+                    <div className="grid grid-cols-5 gap-2 text-xs tabular-nums">
+                      <div className="border border-slate-200 rounded-lg p-2">
+                        <span className="text-slate-500 block">سجل نظيف (تلاميذ)</span>
+                        <strong className="font-mono">
+                          {cohortIntegrity.studentsZeroEventsCount} ({cohortIntegrity.pctStudentsZeroEvents}%)
+                        </strong>
+                      </div>
+                      <div className="border border-slate-200 rounded-lg p-2">
+                        <span className="text-slate-500 block">تلاميذ بأحداث</span>
+                        <strong className="font-mono">
+                          {cohortIntegrity.studentsWithEventsCount} ({cohortIntegrity.pctStudentsWithEvents}%)
+                        </strong>
+                      </div>
+                      <div className="border border-slate-200 rounded-lg p-2">
+                        <span className="text-slate-500 block">تحتاج مراجعة</span>
+                        <strong className="font-mono">{cohortIntegrity.needsReviewStudentsCount}</strong>
+                      </div>
+                      <div className="border border-slate-200 rounded-lg p-2">
+                        <span className="text-slate-500 block">إجمالي الأحداث</span>
+                        <strong className="font-mono">{cohortIntegrity.totalEventsCount}</strong>
+                      </div>
+                      <div className="border border-slate-200 rounded-lg p-2">
+                        <span className="text-slate-500 block">لصق ممنوع</span>
+                        <strong className="font-mono">
+                          {cohortIntegrity.blockedPasteCount} ({cohortIntegrity.pctPasteOfTotalEvents}%)
+                        </strong>
+                      </div>
+                    </div>
+                    <p className="text-[11px] text-slate-500">{NON_PUNITIVE_POLICY_NOTICE_AR}</p>
+                  </div>
+                )}
               </>
             );
           })()}

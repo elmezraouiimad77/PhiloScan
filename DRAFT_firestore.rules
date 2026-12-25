@@ -41,11 +41,46 @@ service cloud.firestore {
              request.auth.token.firebase.sign_in_provider == 'anonymous';
     }
 
-    // Fail-closed teacher active status check
+    function isValidGuestStudentUid(uid) {
+      return uid is string &&
+             uid.size() >= 18 &&
+             uid.size() <= 48 &&
+             uid.matches('^stu_g_[a-f0-9]+$');
+    }
+
+    function isValidSignedEnvelope(env, expectedSubId, expectedSessId, expectedStuUid) {
+      return env is map &&
+             env.keys().hasAll([
+               'submissionId', 'sessionId', 'studentAuthUid',
+               'answersHash', 'analysisHash', 'analysisOrigin', 'signedAt', 'jti', 'hmac'
+             ]) &&
+             env.keys().hasOnly([
+               'version', 'schemaVersion', 'submissionId', 'sessionId', 'studentAuthUid',
+               'answersHash', 'analysisHash', 'analysisOrigin', 'signedAt', 'jti', 'hmac',
+               'contentTruthDisclaimer'
+             ]) &&
+             (!('version' in env) || env.version == 'v1') &&
+             (!('schemaVersion' in env) || (env.schemaVersion is int && env.schemaVersion == 1)) &&
+             (!('contentTruthDisclaimer' in env) || (env.contentTruthDisclaimer is string && env.contentTruthDisclaimer.size() <= 400)) &&
+             env.submissionId == expectedSubId &&
+             env.sessionId == expectedSessId &&
+             env.studentAuthUid == expectedStuUid &&
+             env.answersHash is string && env.answersHash.matches('^[a-f0-9]{64}$') &&
+             env.analysisHash is string && env.analysisHash.matches('^[a-f0-9]{64}$') &&
+             env.analysisOrigin in ['gemini', 'heuristic'] &&
+             env.signedAt is string && env.signedAt.size() >= 10 && env.signedAt.size() <= 40 &&
+             env.jti is string && env.jti.size() >= 6 && env.jti.size() <= 128 &&
+             env.hmac is string && env.hmac.matches('^[a-f0-9]{64}$');
+    }
+
+    // Fail-closed teacher active status check (defaults missing legacy isDisabled to false, fails closed if true)
     function isTeacherActive(uid) {
       return isValidId(uid) &&
              exists(/databases/$(database)/documents/teachers/$(uid)) &&
-             get(/databases/$(database)/documents/teachers/$(uid)).data.isDisabled == false;
+             (
+               !('isDisabled' in get(/databases/$(database)/documents/teachers/$(uid)).data) ||
+               get(/databases/$(database)/documents/teachers/$(uid)).data.isDisabled == false
+             );
     }
 
     // Super Admin check: requires email_verified == true, admin record isDisabled == false (or bootstrap email),
@@ -55,7 +90,7 @@ service cloud.firestore {
              request.auth.token.email_verified == true &&
              request.auth.token.firebase.sign_in_provider != 'anonymous' &&
              (
-               request.auth.token.email == 'phillofikr@gmail.com' ||
+               ('email' in request.auth.token && request.auth.token.email.lower() == 'phillofikr@gmail.com') ||
                (
                  exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
                  get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.isDisabled == false
@@ -63,6 +98,7 @@ service cloud.firestore {
              ) &&
              (
                !exists(/databases/$(database)/documents/teachers/$(request.auth.uid)) ||
+               !('isDisabled' in get(/databases/$(database)/documents/teachers/$(request.auth.uid)).data) ||
                get(/databases/$(database)/documents/teachers/$(request.auth.uid)).data.isDisabled == false
              );
     }
@@ -74,6 +110,31 @@ service cloud.firestore {
                url is string && (
                  (url.size() <= 500 && url.matches('^https://[^\\s<>"\']+$')) ||
                  (url.size() <= 250000 && url.matches('^data:image/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$'))
+               )
+             );
+    }
+
+    function isValidSafeHttpsUrl(url) {
+      return url == null ||
+             url == '' ||
+             (url is string && url.size() <= 500 && url.matches('^https://[^\\s<>"\']+$'));
+    }
+
+    function isValidQuestionList(questions) {
+      return questions is list &&
+             questions.size() <= 100 &&
+             (
+               questions.size() == 0 ||
+               (
+                 questions[0] is map &&
+                 questions[0].keys().hasAll(['id', 'type', 'label']) &&
+                 questions[0].keys().hasOnly([
+                   'id', 'type', 'label', 'options', 'required', 'dimension',
+                   'weight', 'hint', 'gridColumns', 'acceptedFileTypes', 'isCustom'
+                 ]) &&
+                 questions[0].id is string && questions[0].id.size() >= 1 && questions[0].id.size() <= 128 &&
+                 questions[0].type is string && questions[0].type.size() >= 1 && questions[0].type.size() <= 32 &&
+                 questions[0].label is string && questions[0].label.size() >= 1 && questions[0].label.size() <= 1000
                )
              );
     }
@@ -114,7 +175,7 @@ service cloud.firestore {
                     request.auth.uid == teacherId &&
                     isValidTeacher(incoming()) &&
                     incoming().uid == request.auth.uid &&
-                    incoming().email == request.auth.token.email &&
+                    incoming().email.lower() == request.auth.token.email.lower() &&
                     incoming().role == 'teacher' &&
                     incoming().isDisabled == false &&
                     incoming().createdAt == request.time &&
@@ -125,26 +186,40 @@ service cloud.firestore {
           isAdmin() &&
           incoming().uid == existing().uid &&
           incoming().email == existing().email &&
+          incoming().role == existing().role &&
           incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt == request.time
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['isDisabled', 'updatedAt'])
         ) || (
           isRealUser() &&
           request.auth.uid == teacherId &&
-          existing().isDisabled == false &&
-          incoming().uid == existing().uid &&
+          existing().get('isDisabled', false) == false &&
+          (!('uid' in existing()) || incoming().uid == existing().uid) &&
+          incoming().uid == request.auth.uid &&
           incoming().email == existing().email &&
           incoming().role == existing().role &&
-          incoming().isDisabled == existing().isDisabled &&
-          incoming().createdAt == existing().createdAt &&
+          incoming().isDisabled == existing().get('isDisabled', false) &&
+          (!('createdAt' in existing()) ? incoming().createdAt == request.time : incoming().createdAt == existing().createdAt) &&
           incoming().updatedAt == request.time &&
-          incoming().diff(existing()).affectedKeys().hasOnly([
-            'fullName', 'school', 'regionalAcademy', 'province',
-            'specialty', 'yearsExperience', 'updatedAt'
-          ])
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'fullName', 'school', 'regionalAcademy', 'province',
+              'specialty', 'yearsExperience', 'updatedAt'
+            ]) ||
+            (
+              (!('uid' in existing()) || !('isDisabled' in existing()) || !('createdAt' in existing())) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'uid', 'isDisabled', 'createdAt', 'updatedAt',
+                'fullName', 'school', 'regionalAcademy', 'province',
+                'specialty', 'yearsExperience'
+              ])
+            )
+          )
         )
       );
 
-      allow delete: if isAdmin() && isValidId(teacherId);
+      // Phase C1.2: Disable client hard-deletes on teacher profiles to preserve audit trail & prevent isDisabled bypass.
+      allow delete: if false;
     }
 
     // ============================================
@@ -166,7 +241,8 @@ service cloud.firestore {
                data.keys().hasOnly([
                  'sessionId', 'ownerRef', 'teacherId', 'teacherEmail', 'institution', 'level',
                  'stream', 'class', 'classNumber', 'title', 'province', 'isActive',
-                 'supervisedMode', 'formId', 'formTitle', 'customWeights', 'createdAt', 'updatedAt'
+                 'supervisedMode', 'formId', 'formTitle', 'questions', 'customWeights',
+                 'createdAt', 'updatedAt'
                ]) &&
                isValidId(data.sessionId) &&
                isValidOwnerRef(data.ownerRef) &&
@@ -182,66 +258,88 @@ service cloud.firestore {
                (!('classNumber' in data) || (data.classNumber is string && data.classNumber.size() <= 40)) &&
                (!('formId' in data) || (data.formId is string && data.formId.size() <= 120)) &&
                (!('formTitle' in data) || (data.formTitle is string && data.formTitle.size() <= 200)) &&
+               (!('questions' in data) || isValidQuestionList(data.questions)) &&
                (!('supervisedMode' in data) || data.supervisedMode is bool) &&
                (!('customWeights' in data) || data.customWeights is map);
       }
 
-      // Strictly private to owner teacher or Super Admin (no anonymous or guest reads)
-      allow get: if isSignedIn() && isValidId(sessionId) && (
-        isAdmin() ||
-        (isRealUser() && isTeacherActive(request.auth.uid) && existing().teacherId == request.auth.uid)
-      );
-      allow list: if isSignedIn() && (
-        isAdmin() ||
-        (isRealUser() && isTeacherActive(request.auth.uid) && resource.data.teacherId == request.auth.uid)
-      );
+      // Phase C1.2: Strictly private to owner teacher (no admin wildcard bypass, no anonymous or guest reads)
+      allow get: if isSignedIn() && isValidId(sessionId) &&
+        isRealUser() && (isTeacherActive(request.auth.uid) || isAdmin()) &&
+        (resource == null || existing().teacherId == request.auth.uid);
+      allow list: if isSignedIn() &&
+        isRealUser() && (isTeacherActive(request.auth.uid) || isAdmin()) &&
+        resource.data.teacherId == request.auth.uid;
 
       allow create: if isSignedIn() && isValidId(sessionId) && isValidSession(incoming()) &&
                     incoming().sessionId == sessionId &&
                     incoming().createdAt == request.time &&
-                    incoming().updatedAt == request.time && (
-                      isAdmin() || (
-                        isRealUser() &&
-                        isTeacherActive(request.auth.uid) &&
-                        incoming().teacherId == request.auth.uid
-                      )
-                    );
+                    incoming().updatedAt == request.time &&
+                    isRealUser() &&
+                    (isTeacherActive(request.auth.uid) || isAdmin()) &&
+                    incoming().teacherId == request.auth.uid;
 
       allow update: if isSignedIn() && isValidId(sessionId) && isValidSession(incoming()) &&
-                    incoming().sessionId == existing().sessionId &&
-                    incoming().teacherId == existing().teacherId &&
-                    incoming().ownerRef == existing().ownerRef &&
-                    incoming().createdAt == existing().createdAt &&
-                    incoming().updatedAt == request.time && (
-                      isAdmin() || (
-                        isRealUser() &&
-                        isTeacherActive(request.auth.uid) &&
-                        existing().teacherId == request.auth.uid &&
-                        incoming().diff(existing()).affectedKeys().hasOnly([
+                    (!('sessionId' in existing()) ? incoming().sessionId == sessionId : incoming().sessionId == existing().sessionId) &&
+                    (!('ownerRef' in existing()) || incoming().ownerRef == existing().ownerRef) &&
+                    (!('createdAt' in existing()) ? incoming().createdAt == request.time : incoming().createdAt == existing().createdAt) &&
+                    incoming().updatedAt == request.time &&
+                    isRealUser() &&
+                    (isTeacherActive(request.auth.uid) || isAdmin()) &&
+                    (
+                      ('teacherId' in existing() && existing().teacherId == request.auth.uid && incoming().teacherId == existing().teacherId) ||
+                      (
+                        !('teacherId' in existing()) &&
+                        !('ownerRef' in existing()) &&
+                        'teacherEmail' in existing() &&
+                        existing().teacherEmail is string &&
+                        existing().teacherEmail.lower() == request.auth.token.email.lower() &&
+                        incoming().teacherId == request.auth.uid
+                      )
+                    ) &&
+                    (
+                      (
+                        incoming().diff(existing()).addedKeys().hasOnly([
                           'class', 'classNumber', 'institution', 'isActive', 'level', 'stream',
                           'title', 'province', 'supervisedMode', 'formId', 'formTitle',
-                          'teacherEmail', 'customWeights', 'updatedAt'
+                          'questions', 'teacherEmail', 'customWeights', 'updatedAt'
+                        ]) &&
+                        incoming().diff(existing()).changedKeys().hasOnly([
+                          'class', 'classNumber', 'institution', 'isActive', 'level', 'stream',
+                          'title', 'province', 'supervisedMode', 'formId', 'formTitle',
+                          'questions', 'teacherEmail', 'customWeights', 'updatedAt'
+                        ])
+                      ) || (
+                        (!('ownerRef' in existing()) || !('createdAt' in existing()) || !('sessionId' in existing()) || !('teacherId' in existing())) &&
+                        incoming().diff(existing()).addedKeys().hasOnly([
+                          'sessionId', 'teacherId', 'ownerRef', 'createdAt', 'class', 'classNumber', 'institution', 'isActive', 'level', 'stream',
+                          'title', 'province', 'supervisedMode', 'formId', 'formTitle',
+                          'questions', 'teacherEmail', 'customWeights', 'updatedAt'
+                        ]) &&
+                        incoming().diff(existing()).changedKeys().hasOnly([
+                          'sessionId', 'teacherId', 'ownerRef', 'createdAt', 'class', 'classNumber', 'institution', 'isActive', 'level', 'stream',
+                          'title', 'province', 'supervisedMode', 'formId', 'formTitle',
+                          'questions', 'teacherEmail', 'customWeights', 'updatedAt'
                         ])
                       )
                     );
 
-      allow delete: if isSignedIn() && isValidId(sessionId) && (
-        isAdmin() ||
-        (isRealUser() && isTeacherActive(request.auth.uid) && existing().teacherId == request.auth.uid)
-      );
+      allow delete: if isSignedIn() && isValidId(sessionId) &&
+        isRealUser() && (isTeacherActive(request.auth.uid) || isAdmin()) &&
+        existing().teacherId == request.auth.uid;
 
       // ------------------------------------------
       // SUBCOLLECTION: LIVE PRESENCE HEARTBEATS
       // ------------------------------------------
       match /presence/{studentAuthUid} {
-        function isValidPresence(data) {
+        function isValidPresence(data, expectedUid) {
           return data.keys().hasAll(['sessionId', 'studentAuthUid', 'status', 'lastHeartbeatAt']) &&
                  data.keys().hasOnly([
                    'sessionId', 'studentAuthUid', 'studentLabel', 'status',
                    'violationCount', 'currentQuestionIndex', 'lastHeartbeatAt'
                  ]) &&
                  data.sessionId == sessionId &&
-                 data.studentAuthUid == request.auth.uid &&
+                 data.studentAuthUid == expectedUid &&
                  data.status in ['active', 'submitted', 'away', 'flagged'] &&
                  (!('studentLabel' in data) || (data.studentLabel is string && data.studentLabel.size() <= 128)) &&
                  (!('violationCount' in data) || (data.violationCount is int && data.violationCount >= 0 && data.violationCount <= 50)) &&
@@ -250,67 +348,99 @@ service cloud.firestore {
         }
 
         allow get: if isSignedIn() && isValidId(studentAuthUid) && (
-          isAdmin() ||
           request.auth.uid == studentAuthUid ||
-          (isRealUser() && isTeacherActive(request.auth.uid) && get(/databases/$(database)/documents/sessions/$(sessionId)).data.teacherId == request.auth.uid)
+          (
+            isRealUser() &&
+            (isTeacherActive(request.auth.uid) || isAdmin()) &&
+            exists(/databases/$(database)/documents/sessions/$(sessionId)) &&
+            get(/databases/$(database)/documents/sessions/$(sessionId)).data.teacherId == request.auth.uid
+          )
         );
-        allow list: if isSignedIn() && (
-          isAdmin() ||
-          (isRealUser() && isTeacherActive(request.auth.uid) && get(/databases/$(database)/documents/sessions/$(sessionId)).data.teacherId == request.auth.uid)
-        );
+        allow list: if isSignedIn() &&
+          isRealUser() &&
+          (isTeacherActive(request.auth.uid) || isAdmin()) &&
+          exists(/databases/$(database)/documents/sessions/$(sessionId)) &&
+          get(/databases/$(database)/documents/sessions/$(sessionId)).data.teacherId == request.auth.uid;
 
-        allow create, update: if isSignedIn() &&
-                              isValidId(studentAuthUid) &&
+        // Phase C1.3: Unauthenticated writes closed. Requires real Firebase Anonymous Auth matching studentAuthUid.
+        allow create, update: if isValidId(studentAuthUid) &&
+                              isStudentAnon() &&
                               request.auth.uid == studentAuthUid &&
                               exists(/databases/$(database)/documents/publicSessions/$(sessionId)) &&
                               get(/databases/$(database)/documents/publicSessions/$(sessionId)).data.isActive == true &&
-                              isValidPresence(incoming());
+                              isValidPresence(incoming(), request.auth.uid);
 
-        allow delete: if isSignedIn() && (
-          isAdmin() ||
-          (isRealUser() && isTeacherActive(request.auth.uid) && get(/databases/$(database)/documents/sessions/$(sessionId)).data.teacherId == request.auth.uid)
-        );
+        allow delete: if isSignedIn() &&
+          isRealUser() &&
+          (isTeacherActive(request.auth.uid) || isAdmin()) &&
+          exists(/databases/$(database)/documents/sessions/$(sessionId)) &&
+          get(/databases/$(database)/documents/sessions/$(sessionId)).data.teacherId == request.auth.uid;
       }
 
       // ------------------------------------------
       // SUBCOLLECTION: ADVISORY VIOLATION EVENTS
       // ------------------------------------------
       match /violationEvents/{eventId} {
-        function isValidViolationEvent(data) {
+        function isValidViolationEvent(data, expectedUid) {
           return data.keys().hasAll(['seq', 'studentAuthUid', 'sessionId', 'type', 'occurredAt']) &&
-                 data.keys().hasOnly(['seq', 'studentAuthUid', 'sessionId', 'type', 'details', 'advisoryOnly', 'occurredAt']) &&
+                 data.keys().hasOnly([
+                   'eventId', 'seq', 'studentAuthUid', 'sessionId', 'submissionId',
+                   'type', 'category', 'status', 'outcome', 'summary', 'fieldHint',
+                   'details', 'advisoryOnly', 'clientOccurredAt', 'occurredAt'
+                 ]) &&
                  data.seq is int &&
                  data.seq >= 1 &&
                  data.seq <= 50 &&
-                 eventId == (request.auth.uid + '_' + string(data.seq)) &&
-                 data.studentAuthUid == request.auth.uid &&
+                 eventId == (expectedUid + '_' + string(data.seq)) &&
+                 (!('eventId' in data) || data.eventId == eventId) &&
+                 data.studentAuthUid == expectedUid &&
                  data.sessionId == sessionId &&
+                 (!('submissionId' in data) || data.submissionId == (sessionId + '_' + expectedUid)) &&
                  data.type in [
-                   'tab_switch', 'window_blur', 'fullscreen_exit', 'copy_paste',
-                   'idle_timeout', 'devtools_suspect', 'focus_lost', 'other'
+                   'paste_attempt', 'paste_shortcut', 'paste_context_menu', 'drag_drop_attempt',
+                   'tab_switch', 'window_blur', 'focus_lost', 'fullscreen_exit',
+                   'copy_attempt', 'copy_paste', 'devtools_suspect', 'idle_timeout',
+                   'multi_tab', 'page_reload', 'other'
                  ] &&
+                 (!('category' in data) || data.category in ['paste', 'focus', 'environment', 'shortcut']) &&
+                 (!('status' in data) || data.status in ['blocked', 'observed', 'needs_review']) &&
+                 (!('outcome' in data) || data.outcome in ['prevented', 'logged', 'flagged_for_review']) &&
+                 (!('summary' in data) || (data.summary is string && data.summary.size() <= 240)) &&
+                 (!('fieldHint' in data) || (data.fieldHint is string && data.fieldHint.size() <= 64)) &&
                  (!('details' in data) || (data.details is string && data.details.size() <= 400)) &&
                  (!('advisoryOnly' in data) || data.advisoryOnly == true) &&
+                 (!('clientOccurredAt' in data) || (data.clientOccurredAt is string && data.clientOccurredAt.size() <= 40)) &&
                  data.occurredAt == request.time;
         }
 
-        allow get, list: if isSignedIn() && (
-          isAdmin() ||
-          (isRealUser() && isTeacherActive(request.auth.uid) && get(/databases/$(database)/documents/sessions/$(sessionId)).data.teacherId == request.auth.uid)
-        );
+        allow get, list: if isSignedIn() &&
+          isRealUser() &&
+          (isTeacherActive(request.auth.uid) || isAdmin()) &&
+          exists(/databases/$(database)/documents/sessions/$(sessionId)) &&
+          get(/databases/$(database)/documents/sessions/$(sessionId)).data.teacherId == request.auth.uid;
 
-        allow create: if isSignedIn() &&
+        // Phase C1.3: Unauthenticated writes closed. Requires real Firebase Anonymous Auth matching eventId prefix and studentAuthUid.
+        allow create: if isValidId(eventId) &&
                       !exists(/databases/$(database)/documents/sessions/$(sessionId)/violationEvents/$(eventId)) &&
+                      isStudentAnon() &&
                       exists(/databases/$(database)/documents/publicSessions/$(sessionId)) &&
-                      get(/databases/$(database)/documents/publicSessions/$(sessionId)).data.isActive == true &&
-                      isValidViolationEvent(incoming());
+                      (
+                        get(/databases/$(database)/documents/publicSessions/$(sessionId)).data.isActive == true ||
+                        exists(/databases/$(database)/documents/submissions/$(sessionId + '_' + request.auth.uid)) ||
+                        (
+                          get(/databases/$(database)/documents/publicSessions/$(sessionId)).data.updatedAt is timestamp &&
+                          request.time < get(/databases/$(database)/documents/publicSessions/$(sessionId)).data.updatedAt + duration.value(24, 'h')
+                        )
+                      ) &&
+                      isValidViolationEvent(incoming(), request.auth.uid);
 
         allow update: if false;
 
-        allow delete: if isSignedIn() && (
-          isAdmin() ||
-          (isRealUser() && isTeacherActive(request.auth.uid) && get(/databases/$(database)/documents/sessions/$(sessionId)).data.teacherId == request.auth.uid)
-        );
+        allow delete: if isSignedIn() &&
+          isRealUser() &&
+          (isTeacherActive(request.auth.uid) || isAdmin()) &&
+          exists(/databases/$(database)/documents/sessions/$(sessionId)) &&
+          get(/databases/$(database)/documents/sessions/$(sessionId)).data.teacherId == request.auth.uid;
       }
     }
 
@@ -324,8 +454,11 @@ service cloud.firestore {
                data.keys().hasOnly([
                  'sessionId', 'ownerRef', 'title', 'institution', 'level', 'stream',
                  'class', 'classNumber', 'province', 'isActive', 'supervisedMode',
-                 'formId', 'formTitle', 'createdAt', 'updatedAt'
+                 'formId', 'formTitle', 'questions', 'createdAt', 'updatedAt'
                ]) &&
+               !('teacherId' in data) &&
+               !('teacherEmail' in data) &&
+               !('customWeights' in data) &&
                isValidId(data.sessionId) &&
                data.sessionId == sessionId &&
                isValidOwnerRef(data.ownerRef) &&
@@ -339,41 +472,57 @@ service cloud.firestore {
                (!('classNumber' in data) || (data.classNumber is string && data.classNumber.size() <= 40)) &&
                (!('formId' in data) || (data.formId is string && data.formId.size() <= 120)) &&
                (!('formTitle' in data) || (data.formTitle is string && data.formTitle.size() <= 200)) &&
+               (!('questions' in data) || isValidQuestionList(data.questions)) &&
                (!('supervisedMode' in data) || data.supervisedMode is bool) &&
                data.updatedAt == request.time;
       }
 
-      // Public single-document lookup by session code only (list disabled for students/guests)
+      // Phase C1.2: Public single-document lookup by session code only (list disabled for ALL roles including admin)
       allow get: if isValidId(sessionId);
-      allow list: if isAdmin();
+      allow list: if false;
 
-      allow create, update: if isSignedIn() && isValidId(sessionId) && isValidPublicSession(incoming()) && (
-        isAdmin() || (
-          isRealUser() &&
-          isTeacherActive(request.auth.uid) &&
-          getAfter(/databases/$(database)/documents/sessions/$(sessionId)).data.teacherId == request.auth.uid &&
-          getAfter(/databases/$(database)/documents/sessions/$(sessionId)).data.ownerRef == incoming().ownerRef
-        )
-      );
+      allow create: if isSignedIn() && isValidId(sessionId) && isValidPublicSession(incoming()) &&
+        isRealUser() &&
+        (isTeacherActive(request.auth.uid) || isAdmin()) &&
+        getAfter(/databases/$(database)/documents/sessions/$(sessionId)).data.teacherId == request.auth.uid &&
+        getAfter(/databases/$(database)/documents/sessions/$(sessionId)).data.ownerRef == incoming().ownerRef;
 
-      allow delete: if isSignedIn() && isValidId(sessionId) && (
-        isAdmin() || (
-          isRealUser() &&
-          isTeacherActive(request.auth.uid) &&
-          exists(/databases/$(database)/documents/sessions/$(sessionId)) &&
-          get(/databases/$(database)/documents/sessions/$(sessionId)).data.teacherId == request.auth.uid
-        )
-      );
+      allow update: if isSignedIn() && isValidId(sessionId) && isValidPublicSession(incoming()) &&
+                    (!('sessionId' in existing()) ? incoming().sessionId == sessionId : incoming().sessionId == existing().sessionId) &&
+                    (!('ownerRef' in existing()) || incoming().ownerRef == existing().ownerRef) &&
+                    (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
+                    isRealUser() &&
+                    (isTeacherActive(request.auth.uid) || isAdmin()) &&
+                    getAfter(/databases/$(database)/documents/sessions/$(sessionId)).data.teacherId == request.auth.uid &&
+                    getAfter(/databases/$(database)/documents/sessions/$(sessionId)).data.ownerRef == incoming().ownerRef &&
+                    incoming().diff(existing()).addedKeys().hasOnly([
+                      'sessionId', 'ownerRef', 'title', 'institution', 'level', 'stream', 'class', 'classNumber',
+                      'province', 'isActive', 'supervisedMode', 'formId', 'formTitle',
+                      'questions', 'createdAt', 'updatedAt'
+                    ]) &&
+                    incoming().diff(existing()).changedKeys().hasOnly([
+                      'title', 'institution', 'level', 'stream', 'class', 'classNumber',
+                      'province', 'isActive', 'supervisedMode', 'formId', 'formTitle',
+                      'questions', 'updatedAt'
+                    ]);
+
+      allow delete: if isSignedIn() && isValidId(sessionId) &&
+        isRealUser() &&
+        (isTeacherActive(request.auth.uid) || isAdmin()) &&
+        exists(/databases/$(database)/documents/sessions/$(sessionId)) &&
+        get(/databases/$(database)/documents/sessions/$(sessionId)).data.teacherId == request.auth.uid;
     }
 
     // ============================================
     // COLLECTION 3C: OPAQUE OWNER LINKS
     // ============================================
     match /ownerLinks/{ownerRef} {
-      allow get, delete: if isSignedIn() && isValidOwnerRef(ownerRef) && (
-        isAdmin() ||
-        (isRealUser() && isTeacherActive(request.auth.uid) && existing().teacherId == request.auth.uid)
-      );
+      allow get: if isSignedIn() && isValidOwnerRef(ownerRef) &&
+        isRealUser() && (isTeacherActive(request.auth.uid) || isAdmin()) &&
+        (resource == null || existing().teacherId == request.auth.uid);
+      allow delete: if isSignedIn() && isValidOwnerRef(ownerRef) &&
+        isRealUser() && (isTeacherActive(request.auth.uid) || isAdmin()) &&
+        existing().teacherId == request.auth.uid;
       allow list: if false;
       allow update: if false;
 
@@ -384,15 +533,12 @@ service cloud.firestore {
                     incoming().keys().hasOnly(['ownerRef', 'teacherId', 'sessionId', 'createdAt']) &&
                     incoming().ownerRef == ownerRef &&
                     isValidId(incoming().sessionId) &&
-                    incoming().createdAt == request.time && (
-                      isAdmin() || (
-                        isRealUser() &&
-                        isTeacherActive(request.auth.uid) &&
-                        incoming().teacherId == request.auth.uid &&
-                        getAfter(/databases/$(database)/documents/sessions/$(incoming().sessionId)).data.teacherId == request.auth.uid &&
-                        getAfter(/databases/$(database)/documents/sessions/$(incoming().sessionId)).data.ownerRef == ownerRef
-                      )
-                    );
+                    incoming().createdAt == request.time &&
+                    isRealUser() &&
+                    (isTeacherActive(request.auth.uid) || isAdmin()) &&
+                    incoming().teacherId == request.auth.uid &&
+                    getAfter(/databases/$(database)/documents/sessions/$(incoming().sessionId)).data.teacherId == request.auth.uid &&
+                    getAfter(/databases/$(database)/documents/sessions/$(incoming().sessionId)).data.ownerRef == ownerRef;
     }
 
     // ============================================
@@ -402,8 +548,18 @@ service cloud.firestore {
 
       function isValidSubmission(data) {
         return data.keys().hasAll(['studentName', 'studentAuthUid', 'answers', 'analysis', 'sessionId', 'ownerRef']) &&
+               data.keys().hasOnly([
+                 'id', 'studentAuthUid', 'studentName', 'answers', 'analysis', 'signedEnvelope',
+                 'sessionId', 'ownerRef', 'teacherId', 'teacherEmail', 'teacherNotes',
+                 'overriddenClassification', 'deliveryReceiptId', 'deliveredAt', 'deliveryChannel',
+                 'reliabilityIndex', 'violations', 'integritySummary', 'proctoringAdvisory',
+                 'sessionTitle', 'institution', 'level', 'stream', 'classNumber',
+                 'submittedAt', 'cloudSyncedAt', 'localUpdatedAt'
+               ]) &&
                !('trustedAnalysis' in data) &&
                !('analysisStatus' in data) &&
+               !('signatureIntegrity' in data) &&
+               !('syncState' in data) &&
                data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 128 &&
                isValidId(data.studentAuthUid) &&
                data.answers is map &&
@@ -411,93 +567,132 @@ service cloud.firestore {
                isValidId(data.sessionId) && data.sessionId.size() <= 64 &&
                isValidOwnerRef(data.ownerRef) &&
                (!('id' in data) || (data.id is string && data.id.size() <= 200)) &&
+               (!('signedEnvelope' in data) || data.signedEnvelope is map) &&
                (!('teacherId' in data) || (data.teacherId is string && data.teacherId.size() <= 128)) &&
                (!('teacherEmail' in data) || (data.teacherEmail is string && data.teacherEmail.size() <= 200)) &&
                (!('teacherNotes' in data) || (data.teacherNotes is string && data.teacherNotes.size() <= 2000)) &&
                (!('overriddenClassification' in data) || data.overriddenClassification == null || (data.overriddenClassification is string && data.overriddenClassification.size() <= 100)) &&
                (!('deliveryReceiptId' in data) || (data.deliveryReceiptId is string && data.deliveryReceiptId.size() <= 64)) &&
                (!('deliveredAt' in data) || (data.deliveredAt is string && data.deliveredAt.size() <= 40)) &&
+               (!('deliveryChannel' in data) || data.deliveryChannel in ['realtime_direct', 'offline_requeued', 'standard_api']) &&
+               (!('violations' in data) || (data.violations is list && data.violations.size() <= 50)) &&
+               (!('integritySummary' in data) || (
+                 data.integritySummary is map &&
+                 data.integritySummary.keys().hasOnly([
+                   'totalEvents', 'blockedPasteCount', 'observedFocusCount',
+                   'needsReviewCount', 'reviewStatus', 'byType', 'byCategory', 'timeline'
+                 ]) &&
+                 (!('totalEvents' in data.integritySummary) || (data.integritySummary.totalEvents is int && data.integritySummary.totalEvents >= 0 && data.integritySummary.totalEvents <= 200)) &&
+                 (!('blockedPasteCount' in data.integritySummary) || (data.integritySummary.blockedPasteCount is int && data.integritySummary.blockedPasteCount >= 0 && data.integritySummary.blockedPasteCount <= 200)) &&
+                 (!('observedFocusCount' in data.integritySummary) || (data.integritySummary.observedFocusCount is int && data.integritySummary.observedFocusCount >= 0 && data.integritySummary.observedFocusCount <= 200)) &&
+                 (!('needsReviewCount' in data.integritySummary) || (data.integritySummary.needsReviewCount is int && data.integritySummary.needsReviewCount >= 0 && data.integritySummary.needsReviewCount <= 200)) &&
+                 (!('reviewStatus' in data.integritySummary) || data.integritySummary.reviewStatus in ['clean', 'observed', 'needs_review']) &&
+                 (!('byType' in data.integritySummary) || data.integritySummary.byType is map) &&
+                 (!('byCategory' in data.integritySummary) || data.integritySummary.byCategory is map) &&
+                 (!('timeline' in data.integritySummary) || (data.integritySummary.timeline is list && data.integritySummary.timeline.size() <= 50))
+               )) &&
+               (!('proctoringAdvisory' in data) || data.proctoringAdvisory is bool) &&
+               (!('sessionTitle' in data) || (data.sessionTitle is string && data.sessionTitle.size() <= 200)) &&
                (!('institution' in data) || (data.institution is string && data.institution.size() <= 200)) &&
                (!('level' in data) || (data.level is string && data.level.size() <= 100)) &&
                (!('stream' in data) || (data.stream is string && data.stream.size() <= 100)) &&
                (!('classNumber' in data) || (data.classNumber is string && data.classNumber.size() <= 40)) &&
+               (!('localUpdatedAt' in data) || (data.localUpdatedAt is string && data.localUpdatedAt.size() <= 40)) &&
                (!('reliabilityIndex' in data) || (data.reliabilityIndex is int && data.reliabilityIndex >= 0 && data.reliabilityIndex <= 100));
       }
 
-      allow create: if isSignedIn() && isValidId(submissionId) && isValidSubmission(incoming()) && (
-        isAdmin() || (
+      // Phase C1.3: Unauthenticated (request.auth == null) submissions strictly denied.
+      // Note: signedEnvelope shape is validated by isValidSignedEnvelope when present,
+      // but cryptographic authenticity MUST be verified server-side via HMAC-SHA256.
+      allow create: if isValidId(submissionId) && isValidSubmission(incoming()) && isSignedIn() && (
+        (
           isStudentAnon() &&
           submissionId == (incoming().sessionId + '_' + request.auth.uid) &&
+          (!('id' in incoming()) || incoming().id == submissionId) &&
           incoming().studentAuthUid == request.auth.uid &&
           incoming().submittedAt == request.time &&
           !('teacherId' in incoming()) &&
           !('teacherEmail' in incoming()) &&
+          !('signatureIntegrity' in incoming()) &&
+          (!('signedEnvelope' in incoming()) || isValidSignedEnvelope(
+            incoming().signedEnvelope,
+            submissionId,
+            incoming().sessionId,
+            request.auth.uid
+          )) &&
           exists(/databases/$(database)/documents/publicSessions/$(incoming().sessionId)) &&
           get(/databases/$(database)/documents/publicSessions/$(incoming().sessionId)).data.isActive == true &&
           incoming().ownerRef == get(/databases/$(database)/documents/publicSessions/$(incoming().sessionId)).data.ownerRef
         ) || (
           isRealUser() &&
-          isTeacherActive(request.auth.uid) &&
+          (isTeacherActive(request.auth.uid) || isAdmin()) &&
           'teacherId' in incoming() &&
           incoming().teacherId == request.auth.uid &&
-          incoming().cloudSyncedAt == request.time
+          incoming().cloudSyncedAt == request.time &&
+          exists(/databases/$(database)/documents/sessions/$(incoming().sessionId)) &&
+          get(/databases/$(database)/documents/sessions/$(incoming().sessionId)).data.teacherId == request.auth.uid &&
+          incoming().ownerRef == get(/databases/$(database)/documents/sessions/$(incoming().sessionId)).data.ownerRef
         )
       );
 
-      allow get: if isValidId(submissionId) && isSignedIn() && (
-        isAdmin() ||
-        (isStudentAnon() && existing().studentAuthUid == request.auth.uid) ||
+      allow get: if isValidId(submissionId) && isSignedIn() &&
+        isRealUser() &&
+        (isTeacherActive(request.auth.uid) || isAdmin()) &&
         (
-          isRealUser() &&
-          isTeacherActive(request.auth.uid) &&
+          resource == null ||
+          ('teacherId' in existing() && existing().teacherId == request.auth.uid) ||
           (
-            ('teacherId' in existing() && existing().teacherId == request.auth.uid) ||
+            exists(/databases/$(database)/documents/sessions/$(existing().sessionId)) &&
             get(/databases/$(database)/documents/sessions/$(existing().sessionId)).data.teacherId == request.auth.uid
           )
-        )
-      );
+        );
 
-      allow list: if isSignedIn() && (
-        isAdmin() ||
+      allow list: if isSignedIn() &&
+        isRealUser() &&
+        (isTeacherActive(request.auth.uid) || isAdmin()) &&
         (
-          isRealUser() &&
-          isTeacherActive(request.auth.uid) &&
+          ('teacherId' in resource.data && resource.data.teacherId == request.auth.uid) ||
           (
-            ('teacherId' in resource.data && resource.data.teacherId == request.auth.uid) ||
+            exists(/databases/$(database)/documents/sessions/$(resource.data.sessionId)) &&
             get(/databases/$(database)/documents/sessions/$(resource.data.sessionId)).data.teacherId == request.auth.uid
           )
-        )
-      );
+        );
 
-      allow update: if isValidId(submissionId) && isSignedIn() && isValidSubmission(incoming()) && (
-        isAdmin() || (
-          isRealUser() &&
-          isTeacherActive(request.auth.uid) &&
+      allow update: if isValidId(submissionId) && isSignedIn() && isValidSubmission(incoming()) &&
+        isRealUser() &&
+        (isTeacherActive(request.auth.uid) || isAdmin()) &&
+        (
+          ('teacherId' in existing() && existing().teacherId == request.auth.uid) ||
           (
-            ('teacherId' in existing() && existing().teacherId == request.auth.uid) ||
-            get(/databases/$(database)/documents/sessions/$(existing().sessionId)).data.teacherId == request.auth.uid
-          ) &&
-          incoming().sessionId == existing().sessionId &&
-          incoming().ownerRef == existing().ownerRef &&
-          incoming().studentAuthUid == existing().studentAuthUid &&
-          incoming().cloudSyncedAt == request.time &&
-          incoming().diff(existing()).affectedKeys().hasOnly([
-            'teacherNotes', 'overriddenClassification', 'deliveryReceiptId',
-            'deliveredAt', 'cloudSyncedAt', 'studentName'
-          ])
-        )
-      );
-
-      allow delete: if isValidId(submissionId) && isSignedIn() && (
-        isAdmin() || (
-          isRealUser() &&
-          isTeacherActive(request.auth.uid) &&
-          (
-            ('teacherId' in existing() && existing().teacherId == request.auth.uid) ||
+            exists(/databases/$(database)/documents/sessions/$(existing().sessionId)) &&
             get(/databases/$(database)/documents/sessions/$(existing().sessionId)).data.teacherId == request.auth.uid
           )
-        )
-      );
+        ) &&
+        incoming().sessionId == existing().sessionId &&
+        incoming().ownerRef == existing().ownerRef &&
+        incoming().studentAuthUid == existing().studentAuthUid &&
+        (
+          (!('teacherId' in existing()) && (!('teacherId' in incoming()) || incoming().teacherId == request.auth.uid)) ||
+          ('teacherId' in existing() && incoming().teacherId == existing().teacherId)
+        ) &&
+        (!('teacherEmail' in existing()) || !('teacherEmail' in incoming()) || incoming().teacherEmail == existing().teacherEmail) &&
+        incoming().cloudSyncedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'teacherNotes', 'overriddenClassification', 'deliveryReceiptId',
+          'deliveredAt', 'cloudSyncedAt', 'studentName',
+          'analysis', 'signedEnvelope', 'teacherId', 'teacherEmail', 'localUpdatedAt'
+        ]);
+
+      allow delete: if isValidId(submissionId) && isSignedIn() &&
+        isRealUser() &&
+        (isTeacherActive(request.auth.uid) || isAdmin()) &&
+        (
+          ('teacherId' in existing() && existing().teacherId == request.auth.uid) ||
+          (
+            exists(/databases/$(database)/documents/sessions/$(existing().sessionId)) &&
+            get(/databases/$(database)/documents/sessions/$(existing().sessionId)).data.teacherId == request.auth.uid
+          )
+        );
     }
 
     // ============================================
@@ -507,57 +702,72 @@ service cloud.firestore {
 
       function isValidForm(data) {
         return data.keys().hasAll(['formId', 'title', 'teacherId', 'status', 'isTemplate']) &&
+               data.keys().hasOnly([
+                 'formId', 'title', 'description', 'teacherId', 'teacherEmail',
+                 'questions', 'status', 'isTemplate', 'level', 'stream',
+                 'classNumber', 'lessonTopic', 'pedagogicalGoal', 'aim',
+                 'measuredIndicators', 'createdAt', 'updatedAt'
+               ]) &&
                isValidId(data.formId) &&
-               data.title is string && data.title.size() <= 200 &&
+               data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
                isValidId(data.teacherId) &&
                data.isTemplate is bool &&
                data.status in ['saved', 'published', 'ready'] &&
+               (!('description' in data) || (data.description is string && data.description.size() <= 2000)) &&
                (!('teacherEmail' in data) || (data.teacherEmail is string && data.teacherEmail.size() <= 200)) &&
-               (!('questions' in data) || data.questions is list);
+               (!('level' in data) || (data.level is string && data.level.size() <= 100)) &&
+               (!('stream' in data) || (data.stream is string && data.stream.size() <= 100)) &&
+               (!('classNumber' in data) || (data.classNumber is string && data.classNumber.size() <= 40)) &&
+               (!('lessonTopic' in data) || (data.lessonTopic is string && data.lessonTopic.size() <= 200)) &&
+               (!('pedagogicalGoal' in data) || (data.pedagogicalGoal is string && data.pedagogicalGoal.size() <= 1000)) &&
+               (!('aim' in data) || (data.aim is string && data.aim.size() <= 1000)) &&
+               (!('measuredIndicators' in data) || (data.measuredIndicators is list && data.measuredIndicators.size() <= 20)) &&
+               (!('questions' in data) || isValidQuestionList(data.questions));
       }
 
-      allow get: if isValidId(formId) && (
-        existing().isTemplate == true ||
-        (isSignedIn() && (isAdmin() || (isRealUser() && isTeacherActive(request.auth.uid) && existing().teacherId == request.auth.uid)))
+      // Phase C1.2: Authenticated reads only; admin manages central templates ONLY (never foreign private forms).
+      allow get: if isSignedIn() && isValidId(formId) && isRealUser() && (
+        (resource == null && (isAdmin() || isTeacherActive(request.auth.uid))) ||
+        (resource != null && (
+          (existing().isTemplate == true && (isAdmin() || isTeacherActive(request.auth.uid))) ||
+          (existing().teacherId == request.auth.uid && (isAdmin() || isTeacherActive(request.auth.uid)))
+        ))
       );
 
-      allow list: if isSignedIn() && (
-        isAdmin() ||
-        resource.data.isTemplate == true ||
-        (isRealUser() && isTeacherActive(request.auth.uid) && resource.data.teacherId == request.auth.uid)
+      allow list: if isSignedIn() && isRealUser() && (
+        (resource.data.isTemplate == true && (isAdmin() || isTeacherActive(request.auth.uid))) ||
+        (resource.data.teacherId == request.auth.uid && (isAdmin() || isTeacherActive(request.auth.uid)))
       );
 
       allow create: if isSignedIn() && isValidId(formId) && isValidForm(incoming()) &&
-                    incoming().formId == formId && (
-                      isAdmin() || (
-                        isRealUser() &&
-                        isTeacherActive(request.auth.uid) &&
-                        incoming().teacherId == request.auth.uid &&
-                        incoming().isTemplate == false &&
-                        incoming().createdAt == request.time &&
-                        incoming().updatedAt == request.time
-                      )
+                    incoming().formId == formId &&
+                    isRealUser() &&
+                    incoming().teacherId == request.auth.uid &&
+                    incoming().createdAt == request.time &&
+                    incoming().updatedAt == request.time && (
+                      (incoming().isTemplate == true && isAdmin()) ||
+                      (incoming().isTemplate == false && (isTeacherActive(request.auth.uid) || isAdmin()))
                     );
 
       allow update: if isSignedIn() && isValidId(formId) && isValidForm(incoming()) &&
+                    isRealUser() &&
                     incoming().formId == existing().formId &&
-                    incoming().teacherId == existing().teacherId && (
-                      isAdmin() || (
-                        isRealUser() &&
-                        isTeacherActive(request.auth.uid) &&
-                        existing().teacherId == request.auth.uid &&
-                        incoming().isTemplate == existing().isTemplate &&
-                        incoming().createdAt == existing().createdAt &&
-                        incoming().updatedAt == request.time &&
-                        incoming().diff(existing()).affectedKeys().hasOnly([
-                          'title', 'description', 'questions', 'status', 'updatedAt',
-                          'level', 'stream', 'classNumber', 'lessonTopic', 'pedagogicalGoal'
-                        ])
-                      )
+                    incoming().teacherId == existing().teacherId &&
+                    incoming().isTemplate == existing().isTemplate &&
+                    incoming().createdAt == existing().createdAt &&
+                    incoming().updatedAt == request.time &&
+                    incoming().diff(existing()).affectedKeys().hasOnly([
+                      'title', 'description', 'questions', 'status', 'updatedAt',
+                      'level', 'stream', 'classNumber', 'lessonTopic', 'pedagogicalGoal',
+                      'aim', 'measuredIndicators', 'teacherEmail'
+                    ]) && (
+                      (existing().isTemplate == true && isAdmin()) ||
+                      (existing().isTemplate == false && existing().teacherId == request.auth.uid && (isTeacherActive(request.auth.uid) || isAdmin()))
                     );
 
-      allow delete: if isSignedIn() && isValidId(formId) && (
-        isAdmin() || (isRealUser() && isTeacherActive(request.auth.uid) && existing().teacherId == request.auth.uid)
+      allow delete: if isSignedIn() && isValidId(formId) && isRealUser() && (
+        (existing().isTemplate == true && isAdmin()) ||
+        (existing().isTemplate == false && existing().teacherId == request.auth.uid && (isTeacherActive(request.auth.uid) || isAdmin()))
       );
     }
 
@@ -584,24 +794,26 @@ service cloud.firestore {
                data.createdAt == request.time;
       }
 
-      allow get, list: if isSignedIn() && (
-        isAdmin() ||
-        (isRealUser() && isTeacherActive(request.auth.uid) && resource.data.reporterUid == request.auth.uid)
-      );
+      // Phase C1.2: Strictly owner-only reports (no admin access to teacher/student report content)
+      allow get, list: if isSignedIn() &&
+        isRealUser() && (isTeacherActive(request.auth.uid) || isAdmin()) &&
+        resource.data.reporterUid == request.auth.uid;
 
       allow create: if isSignedIn() && isValidId(reportId) &&
                     isRealUser() &&
-                    (isAdmin() || isTeacherActive(request.auth.uid)) &&
+                    (isTeacherActive(request.auth.uid) || isAdmin()) &&
                     isValidReport(incoming()) &&
                     incoming().reporterUid == request.auth.uid && (
                       !('sessionId' in incoming()) ||
                       incoming().sessionId == null ||
                       incoming().sessionId == '' ||
-                      isAdmin() ||
-                      get(/databases/$(database)/documents/sessions/$(incoming().sessionId)).data.teacherId == request.auth.uid
+                      (
+                        exists(/databases/$(database)/documents/sessions/$(incoming().sessionId)) &&
+                        get(/databases/$(database)/documents/sessions/$(incoming().sessionId)).data.teacherId == request.auth.uid
+                      )
                     );
 
-      allow update, delete: if isAdmin();
+      allow update, delete: if false;
     }
 
     // ============================================
@@ -609,33 +821,24 @@ service cloud.firestore {
     // ============================================
     match /config/{configId} {
       allow get: if configId == 'landingPage';
-      allow list: if isAdmin();
-      allow create, update, delete: if isAdmin();
+      allow list: if false;
+      allow create, update: if isAdmin() && configId == 'landingPage' && incoming().keys().size() <= 40;
+      allow delete: if isAdmin() && configId == 'landingPage';
     }
 
     match /stats/{statId} {
-      function isValidStats(data) {
-        return data.keys().hasAll(['teachersCount', 'schoolsCount', 'sessionsCount', 'submissionsCount', 'studentsCount', 'updatedAt']) &&
-               data.keys().hasOnly(['teachersCount', 'schoolsCount', 'sessionsCount', 'submissionsCount', 'studentsCount', 'updatedAt']) &&
-               data.teachersCount is int && data.teachersCount >= 0 &&
-               data.schoolsCount is int && data.schoolsCount >= 0 &&
-               data.sessionsCount is int && data.sessionsCount >= 0 &&
-               data.submissionsCount is int && data.submissionsCount >= 0 &&
-               data.studentsCount is int && data.studentsCount >= 0 &&
-               data.updatedAt is string && data.updatedAt.size() <= 40;
-      }
-
       allow get: if statId == 'public';
-      allow list: if isAdmin();
-      allow create, update: if isAdmin() && isValidId(statId) && isValidStats(incoming());
-      allow delete: if isAdmin();
+      allow list: if false;
+      // Phase C1.2: Disable all client writes to public aggregated stats.
+      allow create, update, delete: if false;
     }
 
     // ============================================
-    // COLLECTION 8: MIGRATION ORPHANS (ADMIN ONLY)
+    // COLLECTION 8: MIGRATION ORPHANS (CLOSED TO CLIENTS)
     // ============================================
     match /migrationOrphans/{orphanId} {
-      allow read, write: if isAdmin();
+      // Phase C1.2: Closed to all clients until a trusted server backend exists.
+      allow read, write: if false;
     }
 
     // ============================================
@@ -689,35 +892,29 @@ service cloud.firestore {
                  data.updatedAt is string && data.updatedAt.size() <= 40;
         }
 
-        allow get: if isSignedIn() && isValidId(userId) && isValidId(settingId) && (isAdmin() || (isRealUser() && isTeacherActive(request.auth.uid) && request.auth.uid == userId));
-        allow list: if isSignedIn() && isValidId(userId) && (isAdmin() || (isRealUser() && isTeacherActive(request.auth.uid) && request.auth.uid == userId));
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(settingId) && isRealUser() && (isTeacherActive(request.auth.uid) || isAdmin()) && request.auth.uid == userId;
+        allow list: if isSignedIn() && isValidId(userId) && isRealUser() && (isTeacherActive(request.auth.uid) || isAdmin()) && request.auth.uid == userId;
 
         allow create: if isSignedIn() && isValidId(userId) && isValidId(settingId) &&
-                      isValidNotificationSettings(incoming()) && (
-                        isAdmin() || (
-                          isRealUser() &&
-                          isTeacherActive(request.auth.uid) &&
-                          request.auth.uid == userId &&
-                          incoming().teacherId == request.auth.uid
-                        )
-                      );
+                      isValidNotificationSettings(incoming()) &&
+                      isRealUser() &&
+                      (isTeacherActive(request.auth.uid) || isAdmin()) &&
+                      request.auth.uid == userId &&
+                      incoming().teacherId == request.auth.uid;
 
         allow update: if isSignedIn() && isValidId(userId) && isValidId(settingId) &&
-                      isValidNotificationSettings(incoming()) && (
-                        isAdmin() || (
-                          isRealUser() &&
-                          isTeacherActive(request.auth.uid) &&
-                          request.auth.uid == userId &&
-                          incoming().teacherId == existing().teacherId &&
-                          incoming().teacherId == request.auth.uid &&
-                          incoming().diff(existing()).affectedKeys().hasOnly([
-                            'consentAccepted', 'consentTimestamp', 'disableAllExternal',
-                            'channels', 'emailConfig', 'whatsappConfig', 'messageTypes', 'updatedAt'
-                          ])
-                        )
-                      );
+                      isValidNotificationSettings(incoming()) &&
+                      isRealUser() &&
+                      (isTeacherActive(request.auth.uid) || isAdmin()) &&
+                      request.auth.uid == userId &&
+                      incoming().teacherId == existing().teacherId &&
+                      incoming().teacherId == request.auth.uid &&
+                      incoming().diff(existing()).affectedKeys().hasOnly([
+                        'consentAccepted', 'consentTimestamp', 'disableAllExternal',
+                        'channels', 'emailConfig', 'whatsappConfig', 'messageTypes', 'updatedAt'
+                      ]);
 
-        allow delete: if isSignedIn() && isValidId(userId) && isValidId(settingId) && (isAdmin() || (isRealUser() && isTeacherActive(request.auth.uid) && request.auth.uid == userId));
+        allow delete: if isSignedIn() && isValidId(userId) && isValidId(settingId) && isRealUser() && (isTeacherActive(request.auth.uid) || isAdmin()) && request.auth.uid == userId;
       }
 
       match /notifications/{notificationId} {
@@ -761,33 +958,75 @@ service cloud.firestore {
                  data.createdAt is string && data.createdAt.size() <= 40;
         }
 
-        allow get: if isSignedIn() && isValidId(userId) && isValidId(notificationId) && (isAdmin() || (isRealUser() && isTeacherActive(request.auth.uid) && request.auth.uid == userId));
-        allow list: if isSignedIn() && isValidId(userId) && (isAdmin() || (isRealUser() && isTeacherActive(request.auth.uid) && request.auth.uid == userId));
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(notificationId) && isRealUser() && (isTeacherActive(request.auth.uid) || isAdmin()) && request.auth.uid == userId;
+        allow list: if isSignedIn() && isValidId(userId) && isRealUser() && (isTeacherActive(request.auth.uid) || isAdmin()) && request.auth.uid == userId;
 
         allow create: if isSignedIn() && isValidId(userId) && isValidId(notificationId) &&
-                      isValidPedagogicalNotification(incoming()) && (
-                        isAdmin() || (
-                          isRealUser() &&
-                          isTeacherActive(request.auth.uid) &&
-                          request.auth.uid == userId &&
-                          incoming().teacherId == request.auth.uid
-                        )
-                      );
+                      isValidPedagogicalNotification(incoming()) &&
+                      isRealUser() &&
+                      (isTeacherActive(request.auth.uid) || isAdmin()) &&
+                      request.auth.uid == userId &&
+                      incoming().id == notificationId &&
+                      incoming().teacherId == request.auth.uid;
 
         allow update: if isSignedIn() && isValidId(userId) && isValidId(notificationId) &&
-                      isValidPedagogicalNotification(incoming()) && (
-                        isAdmin() || (
-                          isRealUser() &&
-                          isTeacherActive(request.auth.uid) &&
-                          request.auth.uid == userId &&
-                          incoming().teacherId == existing().teacherId &&
-                          incoming().createdAt == existing().createdAt &&
-                          incoming().diff(existing()).affectedKeys().hasOnly(['isRead', 'readAt'])
-                        )
-                      );
+                      isValidPedagogicalNotification(incoming()) &&
+                      isRealUser() &&
+                      (isTeacherActive(request.auth.uid) || isAdmin()) &&
+                      request.auth.uid == userId &&
+                      incoming().id == existing().id &&
+                      incoming().teacherId == existing().teacherId &&
+                      incoming().createdAt == existing().createdAt &&
+                      incoming().diff(existing()).affectedKeys().hasOnly(['isRead', 'readAt']);
 
-        allow delete: if isSignedIn() && isValidId(userId) && isValidId(notificationId) && (isAdmin() || (isRealUser() && isTeacherActive(request.auth.uid) && request.auth.uid == userId));
+        allow delete: if isSignedIn() && isValidId(userId) && isValidId(notificationId) && isRealUser() && (isTeacherActive(request.auth.uid) || isAdmin()) && request.auth.uid == userId;
       }
+    }
+
+    // ============================================
+    // COLLECTION 10: PEDAGOGICAL RESOURCES & ARTICLES
+    // ============================================
+    match /pedagogicalResources/{resourceId} {
+      function isValidPedagogicalResource(data) {
+        return data.keys().hasAll([
+                 'id', 'kind', 'title', 'subtitle', 'targetLevel',
+                 'summary', 'status', 'createdByUid', 'createdAt', 'updatedAt'
+               ]) &&
+               data.keys().hasOnly([
+                 'id', 'kind', 'title', 'subtitle', 'targetLevel',
+                 'summary', 'resourceUrl', 'status', 'createdByUid',
+                 'createdByName', 'createdAt', 'updatedAt'
+               ]) &&
+               isValidId(data.id) &&
+               data.id == resourceId &&
+               data.kind in ['resource', 'article'] &&
+               data.title is string && data.title.size() >= 2 && data.title.size() <= 200 &&
+               data.subtitle is string && data.subtitle.size() <= 240 &&
+               data.targetLevel is string && data.targetLevel.size() <= 120 &&
+               data.summary is string && data.summary.size() >= 2 && data.summary.size() <= 3000 &&
+               (!('resourceUrl' in data) || isValidSafeHttpsUrl(data.resourceUrl)) &&
+               data.status in ['published', 'archived'] &&
+               isValidId(data.createdByUid) &&
+               (!('createdByName' in data) || (data.createdByName is string && data.createdByName.size() <= 200)) &&
+               data.createdAt is string && data.createdAt.size() <= 40 &&
+               data.updatedAt is string && data.updatedAt.size() <= 40;
+      }
+
+      allow get: if isSignedIn() && isValidId(resourceId) && (
+        isAdmin() ||
+        (isRealUser() && isTeacherActive(request.auth.uid) && (resource == null || existing().status == 'published'))
+      );
+
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        (isRealUser() && isTeacherActive(request.auth.uid) && resource.data.status == 'published')
+      );
+
+      allow create: if isAdmin() && isValidId(resourceId) && isValidPedagogicalResource(incoming());
+      allow update: if isAdmin() && isValidId(resourceId) && isValidPedagogicalResource(incoming()) &&
+                    incoming().id == existing().id &&
+                    incoming().createdAt == existing().createdAt;
+      allow delete: if isAdmin() && isValidId(resourceId);
     }
   }
 }

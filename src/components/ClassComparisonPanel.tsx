@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   BarChart,
   Bar,
@@ -14,8 +14,10 @@ import {
   Legend,
   ResponsiveContainer,
 } from 'recharts';
-import { Layers, Printer, AlertTriangle, CheckCircle2 } from 'lucide-react';
+import { Layers, Printer, AlertTriangle, CheckCircle2, FileSpreadsheet, Award, TrendingUp, ShieldCheck, ArrowUpRight, ArrowDownRight, Minus } from 'lucide-react';
 import { DiagnosticSession, StudentSubmission } from '../types';
+import { exportClassComparisonToCsv } from '../lib/csvExport';
+import { buildClassComparisonRows, compareClassesOnSameForm } from '../lib/classroomInsights';
 
 interface ClassComparisonPanelProps {
   sessions: DiagnosticSession[];
@@ -30,78 +32,62 @@ export const ClassComparisonPanel: React.FC<ClassComparisonPanelProps> = ({
   onSelectSession,
   onPrintCohortReport,
 }) => {
-  const comparisonRows = useMemo(() => {
-    const groups = new Map<
-      string,
-      {
-        sessionId: string;
-        title: string;
-        label: string;
-        levelStream: string;
-        subs: StudentSubmission[];
+  const allMetricRows = useMemo(
+    () => buildClassComparisonRows(sessions, submissions),
+    [sessions, submissions]
+  );
+
+  const availableForms = useMemo(() => {
+    const map = new Map<string, { formId: string; formTitle: string; count: number }>();
+    allMetricRows.forEach((r) => {
+      const existing = map.get(r.formId);
+      if (existing) existing.count += 1;
+      else map.set(r.formId, { formId: r.formId, formTitle: r.formTitle, count: 1 });
+    });
+    return Array.from(map.values()).sort((a, b) => b.count - a.count);
+  }, [allMetricRows]);
+
+  const [selectedFormFilter, setSelectedFormFilter] = useState<string>('all');
+  const [classAId, setClassAId] = useState<string>('');
+  const [classBId, setClassBId] = useState<string>('');
+
+  const sameFormPool = useMemo(() => {
+    if (selectedFormFilter !== 'all') {
+      return allMetricRows.filter((r) => r.formId === selectedFormFilter);
+    }
+    const multiForm = availableForms.find((f) => f.count >= 2);
+    return multiForm
+      ? allMetricRows.filter((r) => r.formId === multiForm.formId)
+      : allMetricRows;
+  }, [allMetricRows, selectedFormFilter, availableForms]);
+
+  useEffect(() => {
+    if (sameFormPool.length >= 2) {
+      if (!sameFormPool.some((r) => r.sessionId === classAId)) {
+        setClassAId(sameFormPool[0].sessionId);
       }
-    >();
-
-    sessions.forEach((sess) => {
-      const sid = sess.sessionId.toUpperCase();
-      groups.set(sid, {
-        sessionId: sess.sessionId,
-        title: sess.title,
-        label: `${sess.title.slice(0, 18)} (${sess.classNumber})`,
-        levelStream: `${sess.level} · ${sess.stream}`,
-        subs: [],
-      });
-    });
-
-    submissions.forEach((sub) => {
-      const sid = (sub.sessionId || sub.session_id || 'DEFAULT').toUpperCase();
-      if (!groups.has(sid)) {
-        groups.set(sid, {
-          sessionId: sid,
-          title: sub.sessionTitle || `جلسة ${sid}`,
-          label: `${sid} (قسم ${sub.classNumber || sub.class || '—'})`,
-          levelStream: `${sub.level || '—'} · ${sub.stream || '—'}`,
-          subs: [],
-        });
+      if (!sameFormPool.some((r) => r.sessionId === classBId) || classBId === classAId) {
+        const alt = sameFormPool.find((r) => r.sessionId !== (sameFormPool.some((x) => x.sessionId === classAId) ? classAId : sameFormPool[0].sessionId));
+        setClassBId(alt?.sessionId || '');
       }
-      groups.get(sid)!.subs.push(sub);
-    });
+    }
+  }, [sameFormPool, classAId, classBId]);
 
-    return Array.from(groups.values()).map((g) => {
-      const n = g.subs.length;
-      const avg = (fn: (s: StudentSubmission) => number) =>
-        n > 0 ? Math.round(g.subs.reduce((acc, s) => acc + fn(s), 0) / n) : 0;
+  const pairComparison = useMemo(
+    () => compareClassesOnSameForm(allMetricRows, classAId, classBId),
+    [allMetricRows, classAId, classBId]
+  );
 
-      const contradictionsCount = g.subs.reduce(
-        (acc, s) => acc + (s.analysis?.contradictions?.length || 0),
-        0
-      );
-
-      const obstacleCounts: Record<string, number> = {};
-      g.subs.forEach((s) => {
-        (s.analysis?.cognitiveObstacles || []).forEach((obs) => {
-          obstacleCounts[obs.title] = (obstacleCounts[obs.title] || 0) + 1;
-        });
-      });
-      const topObstacle =
-        Object.entries(obstacleCounts).sort((a, b) => b[1] - a[1])[0]?.[0] || 'لا عوائق سائدة';
-
-      return {
-        sessionId: g.sessionId,
-        title: g.title,
-        label: g.label,
-        levelStream: g.levelStream,
-        count: n,
-        critical: avg((s) => s.analysis?.metrics?.criticalThinking || 0),
-        curiosity: avg((s) => s.analysis?.metrics?.cognitiveCuriosity || 0),
-        fear: avg((s) => s.analysis?.metrics?.cognitiveFear || 0),
-        shallow: avg((s) => s.analysis?.metrics?.shallowThinking || 0),
-        credibility: avg((s) => s.analysis?.credibilityAssessment?.overallScore ?? s.reliabilityIndex ?? 100),
-        contradictionsCount,
-        topObstacle,
-      };
-    });
-  }, [sessions, submissions]);
+  const comparisonRows = useMemo(
+    () =>
+      allMetricRows
+        .filter((r) => selectedFormFilter === 'all' || r.formId === selectedFormFilter)
+        .map((r) => ({
+          ...r,
+          label: `${r.title.slice(0, 18)} (${r.classNumber})`,
+        })),
+    [allMetricRows, selectedFormFilter]
+  );
 
   const globalTopObstacles = useMemo(() => {
     const counts = new Map<string, { title: string; category: string; count: number; intervention: string }>();
@@ -125,6 +111,19 @@ export const ClassComparisonPanel: React.FC<ClassComparisonPanelProps> = ({
       .slice(0, 4);
   }, [submissions]);
 
+  const benchmarks = useMemo(() => {
+    const populated = comparisonRows.filter((r) => r.count > 0);
+    if (populated.length === 0) return null;
+    const topCritical = [...populated].sort((a, b) => b.critical - a.critical)[0];
+    const highestNeed = [...populated].sort(
+      (a, b) => b.fear + b.shallow - (a.fear + a.shallow)
+    )[0];
+    const avgCredibility = Math.round(
+      populated.reduce((acc, r) => acc + r.credibility, 0) / populated.length
+    );
+    return { topCritical, highestNeed, avgCredibility, activeClassesCount: populated.length };
+  }, [comparisonRows]);
+
   return (
     <div className="bg-white rounded-[24px] sm:rounded-[32px] border border-slate-200 p-4 sm:p-6 space-y-6 text-right" dir="rtl">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
@@ -138,15 +137,135 @@ export const ClassComparisonPanel: React.FC<ClassComparisonPanelProps> = ({
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={onPrintCohortReport}
-          className="min-h-[44px] px-4 py-2.5 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-black flex items-center justify-center gap-2 cursor-pointer transition shrink-0"
-        >
-          <Printer className="w-4 h-4" />
-          <span>طباعة التقرير التحليلي للفصل</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            disabled={comparisonRows.length === 0}
+            onClick={() => exportClassComparisonToCsv(comparisonRows)}
+            className="min-h-[44px] px-4 py-2.5 bg-white hover:bg-slate-50 border border-slate-200 disabled:opacity-50 text-slate-800 rounded-xl text-xs font-black flex items-center justify-center gap-2 cursor-pointer transition whitespace-nowrap"
+          >
+            <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
+            <span>تصدير CSV / Excel</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onPrintCohortReport}
+            className="min-h-[44px] px-4 py-2.5 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-black flex items-center justify-center gap-2 cursor-pointer transition whitespace-nowrap"
+          >
+            <Printer className="w-4 h-4" />
+            <span>طباعة التقرير التحليلي للفصل</span>
+          </button>
+        </div>
       </div>
+
+      {/* Same-Form Class A vs Class B Side-by-Side Comparison */}
+      {availableForms.length > 0 && (
+        <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 space-y-4">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <label className="space-y-1 text-xs font-bold text-slate-700">
+              <span>تصفية حسب الاستمارة</span>
+              <select
+                value={selectedFormFilter}
+                onChange={(e) => setSelectedFormFilter(e.target.value)}
+                className="w-full min-h-[44px] rounded-xl border border-slate-200 bg-white px-3 text-xs font-bold text-slate-900 outline-none focus:border-indigo-500"
+              >
+                <option value="all">جميع الاستمارات ({allMetricRows.length} جلسة)</option>
+                {availableForms.map((f) => (
+                  <option key={f.formId} value={f.formId}>
+                    {f.formTitle} ({f.count})
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="space-y-1 text-xs font-bold text-slate-700">
+              <span>الفصل أ (مرجع المقارنة)</span>
+              <select
+                value={classAId}
+                onChange={(e) => setClassAId(e.target.value)}
+                disabled={sameFormPool.length < 2}
+                className="w-full min-h-[44px] rounded-xl border border-slate-200 bg-white px-3 text-xs font-bold text-slate-900 outline-none focus:border-indigo-500 disabled:opacity-60"
+              >
+                {sameFormPool.map((r) => (
+                  <option key={`a-${r.sessionId}`} value={r.sessionId}>
+                    {r.title} · فوج {r.classNumber} ({r.count})
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="space-y-1 text-xs font-bold text-slate-700">
+              <span>الفصل ب (نفس الاستمارة)</span>
+              <select
+                value={classBId}
+                onChange={(e) => setClassBId(e.target.value)}
+                disabled={sameFormPool.length < 2}
+                className="w-full min-h-[44px] rounded-xl border border-slate-200 bg-white px-3 text-xs font-bold text-slate-900 outline-none focus:border-indigo-500 disabled:opacity-60"
+              >
+                {sameFormPool
+                  .filter((r) => r.sessionId !== classAId)
+                  .map((r) => (
+                    <option key={`b-${r.sessionId}`} value={r.sessionId}>
+                      {r.title} · فوج {r.classNumber} ({r.count})
+                    </option>
+                  ))}
+              </select>
+            </label>
+          </div>
+
+          {pairComparison ? (
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 tabular-nums">
+              {[
+                { key: 'critical', label: 'التفكير النقدي', a: pairComparison.classA.critical, b: pairComparison.classB.critical, delta: pairComparison.deltas.critical, higherIsBetter: true },
+                { key: 'curiosity', label: 'الفضول المعرفي', a: pairComparison.classA.curiosity, b: pairComparison.classB.curiosity, delta: pairComparison.deltas.curiosity, higherIsBetter: true },
+                { key: 'fear', label: 'الخوف المعرفي', a: pairComparison.classA.fear, b: pairComparison.classB.fear, delta: pairComparison.deltas.fear, higherIsBetter: false },
+                { key: 'credibility', label: 'المصداقية', a: pairComparison.classA.credibility, b: pairComparison.classB.credibility, delta: pairComparison.deltas.credibility, higherIsBetter: true },
+              ].map((item) => {
+                const isNeutral = item.delta === 0;
+                const isGood = item.higherIsBetter ? item.delta > 0 : item.delta < 0;
+                const deltaColor = isNeutral
+                  ? 'text-slate-500'
+                  : isGood
+                  ? 'text-emerald-700'
+                  : 'text-rose-700';
+                return (
+                  <div
+                    key={item.key}
+                    className="rounded-xl border border-slate-200 bg-white p-3 space-y-1.5"
+                  >
+                    <span className="text-[11px] font-bold text-slate-500 block">{item.label}</span>
+                    <div className="flex items-baseline justify-between gap-2 font-mono">
+                      <span className="text-sm font-black text-slate-900">
+                        أ: {item.a}%
+                      </span>
+                      <span className="text-xs font-bold text-slate-500">
+                        ب: {item.b}%
+                      </span>
+                    </div>
+                    <div className={`inline-flex items-center gap-1 text-[11px] font-mono font-extrabold ${deltaColor}`}>
+                      {isNeutral ? (
+                        <Minus className="w-3.5 h-3.5" aria-hidden="true" />
+                      ) : item.delta > 0 ? (
+                        <ArrowUpRight className="w-3.5 h-3.5" aria-hidden="true" />
+                      ) : (
+                        <ArrowDownRight className="w-3.5 h-3.5" aria-hidden="true" />
+                      )}
+                      <span>
+                        {item.delta > 0 ? `+${item.delta}%` : `${item.delta}%`}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <p className="text-xs text-slate-500 font-medium">
+              للمقارنة المباشرة جنباً إلى جنب، اختر فصلين مختلفين طُبّقت عليهما نفس الاستمارة التشخيصية.
+            </p>
+          )}
+        </div>
+      )}
 
       {comparisonRows.length === 0 ? (
         <div className="p-8 text-center text-xs text-slate-500 bg-slate-50 rounded-2xl border border-dashed border-slate-200">
@@ -154,6 +273,48 @@ export const ClassComparisonPanel: React.FC<ClassComparisonPanelProps> = ({
         </div>
       ) : (
         <>
+          {benchmarks && (
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 tabular-nums">
+              <div className="p-4 rounded-2xl border border-slate-200 bg-slate-50/70 space-y-1">
+                <div className="flex items-center justify-between text-[11px] font-bold text-slate-500">
+                  <span>الفصل الأعلى في التفكير النقدي</span>
+                  <Award className="w-4 h-4 text-emerald-600 shrink-0" />
+                </div>
+                <p className="text-sm font-black text-slate-900 truncate">
+                  {benchmarks.topCritical.title}
+                </p>
+                <p className="text-xs font-mono font-bold text-emerald-700">
+                  {benchmarks.topCritical.critical}% · {benchmarks.topCritical.count} مشاركين
+                </p>
+              </div>
+
+              <div className="p-4 rounded-2xl border border-slate-200 bg-slate-50/70 space-y-1">
+                <div className="flex items-center justify-between text-[11px] font-bold text-slate-500">
+                  <span>الفصل الأكثر حاجة للدعم المنهجي</span>
+                  <TrendingUp className="w-4 h-4 text-amber-600 shrink-0" />
+                </div>
+                <p className="text-sm font-black text-slate-900 truncate">
+                  {benchmarks.highestNeed.title}
+                </p>
+                <p className="text-xs font-mono font-bold text-amber-700">
+                  خوف {benchmarks.highestNeed.fear}% · سطحي {benchmarks.highestNeed.shallow}%
+                </p>
+              </div>
+
+              <div className="p-4 rounded-2xl border border-slate-200 bg-slate-50/70 space-y-1">
+                <div className="flex items-center justify-between text-[11px] font-bold text-slate-500">
+                  <span>متوسط المصداقية العام</span>
+                  <ShieldCheck className="w-4 h-4 text-indigo-600 shrink-0" />
+                </div>
+                <p className="text-xl font-black font-mono text-slate-900">
+                  {benchmarks.avgCredibility}%
+                </p>
+                <p className="text-xs text-slate-500 font-semibold">
+                  عبر {benchmarks.activeClassesCount} فصول نشطة
+                </p>
+              </div>
+            </div>
+          )}
           {/* Bar Chart Comparison */}
           <div className="h-[260px] sm:h-[300px] w-full">
             <ResponsiveContainer width="100%" height="100%">
