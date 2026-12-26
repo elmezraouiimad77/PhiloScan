@@ -18,10 +18,17 @@ import { Layers, Printer, AlertTriangle, CheckCircle2, FileSpreadsheet, Award, T
 import { DiagnosticSession, StudentSubmission } from '../types';
 import { exportClassComparisonToCsv } from '../lib/csvExport';
 import { buildClassComparisonRows, compareClassesOnSameForm } from '../lib/classroomInsights';
+import {
+  UNAVAILABLE_METRIC_LABEL_AR,
+  selectSubmissionsForAggregation,
+  type SubmissionVerificationMap,
+} from '../lib/verifiedAnalytics';
 
 interface ClassComparisonPanelProps {
   sessions: DiagnosticSession[];
   submissions: StudentSubmission[];
+  verificationMap?: SubmissionVerificationMap;
+  isSimulationData?: boolean;
   onSelectSession?: (sessionId: string) => void;
   onPrintCohortReport: () => void;
 }
@@ -29,12 +36,24 @@ interface ClassComparisonPanelProps {
 export const ClassComparisonPanel: React.FC<ClassComparisonPanelProps> = ({
   sessions,
   submissions,
+  verificationMap,
+  isSimulationData = false,
   onSelectSession,
   onPrintCohortReport,
 }) => {
+  const verificationOptions = useMemo(
+    () => ({ verificationMap, isSimulationData }),
+    [verificationMap, isSimulationData]
+  );
+
+  const { eligible: verifiedSubmissions, partition } = useMemo(
+    () => selectSubmissionsForAggregation(submissions, verificationOptions),
+    [submissions, verificationOptions]
+  );
+
   const allMetricRows = useMemo(
-    () => buildClassComparisonRows(sessions, submissions),
-    [sessions, submissions]
+    () => buildClassComparisonRows(sessions, submissions, verificationOptions),
+    [sessions, submissions, verificationOptions]
   );
 
   const availableForms = useMemo(() => {
@@ -91,7 +110,7 @@ export const ClassComparisonPanel: React.FC<ClassComparisonPanelProps> = ({
 
   const globalTopObstacles = useMemo(() => {
     const counts = new Map<string, { title: string; category: string; count: number; intervention: string }>();
-    submissions.forEach((sub) => {
+    verifiedSubmissions.forEach((sub) => {
       (sub.analysis?.cognitiveObstacles || []).forEach((obs) => {
         const existing = counts.get(obs.title);
         if (existing) {
@@ -109,20 +128,22 @@ export const ClassComparisonPanel: React.FC<ClassComparisonPanelProps> = ({
     return Array.from(counts.values())
       .sort((a, b) => b.count - a.count)
       .slice(0, 4);
-  }, [submissions]);
+  }, [verifiedSubmissions]);
 
   const benchmarks = useMemo(() => {
-    const populated = comparisonRows.filter((r) => r.count > 0);
+    const populated = comparisonRows.filter((r) => r.hasVerifiedData && r.critical !== null);
     if (populated.length === 0) return null;
-    const topCritical = [...populated].sort((a, b) => b.critical - a.critical)[0];
+    const topCritical = [...populated].sort((a, b) => (b.critical ?? 0) - (a.critical ?? 0))[0];
     const highestNeed = [...populated].sort(
-      (a, b) => b.fear + b.shallow - (a.fear + a.shallow)
+      (a, b) => (b.fear ?? 0) + (b.shallow ?? 0) - ((a.fear ?? 0) + (a.shallow ?? 0))
     )[0];
     const avgCredibility = Math.round(
-      populated.reduce((acc, r) => acc + r.credibility, 0) / populated.length
+      populated.reduce((acc, r) => acc + (r.credibility ?? 0), 0) / populated.length
     );
     return { topCritical, highestNeed, avgCredibility, activeClassesCount: populated.length };
   }, [comparisonRows]);
+
+  const fmtPct = (v: number | null) => (v === null ? UNAVAILABLE_METRIC_LABEL_AR : `${v}%`);
 
   return (
     <div className="bg-white rounded-[24px] sm:rounded-[32px] border border-slate-200 p-4 sm:p-6 space-y-6 text-right" dir="rtl">
@@ -133,7 +154,7 @@ export const ClassComparisonPanel: React.FC<ClassComparisonPanelProps> = ({
             <span>المقارنة الدقيقة بين الفصول ومصفوفة العوائق المعرفية</span>
           </h4>
           <p className="text-xs text-slate-500 mt-1">
-            مقارنة مستعرضة لمستويات التفكير، مؤشرات المصداقية، وأبرز العوائق الديدكتيكية عبر جميع جلساتك.
+            مقارنة مستعرضة على أساس المشاركات المُتحقَّق منها فقط ({partition.counts.verified} من أصل {partition.counts.received} مستلمة).
           </p>
         </div>
 
@@ -222,8 +243,9 @@ export const ClassComparisonPanel: React.FC<ClassComparisonPanelProps> = ({
                 { key: 'fear', label: 'الخوف المعرفي', a: pairComparison.classA.fear, b: pairComparison.classB.fear, delta: pairComparison.deltas.fear, higherIsBetter: false },
                 { key: 'credibility', label: 'المصداقية', a: pairComparison.classA.credibility, b: pairComparison.classB.credibility, delta: pairComparison.deltas.credibility, higherIsBetter: true },
               ].map((item) => {
-                const isNeutral = item.delta === 0;
-                const isGood = item.higherIsBetter ? item.delta > 0 : item.delta < 0;
+                const hasDelta = item.delta !== null;
+                const isNeutral = !hasDelta || item.delta === 0;
+                const isGood = hasDelta && (item.higherIsBetter ? item.delta! > 0 : item.delta! < 0);
                 const deltaColor = isNeutral
                   ? 'text-slate-500'
                   : isGood
@@ -237,22 +259,26 @@ export const ClassComparisonPanel: React.FC<ClassComparisonPanelProps> = ({
                     <span className="text-[11px] font-bold text-slate-500 block">{item.label}</span>
                     <div className="flex items-baseline justify-between gap-2 font-mono">
                       <span className="text-sm font-black text-slate-900">
-                        أ: {item.a}%
+                        أ: {fmtPct(item.a)}
                       </span>
                       <span className="text-xs font-bold text-slate-500">
-                        ب: {item.b}%
+                        ب: {fmtPct(item.b)}
                       </span>
                     </div>
                     <div className={`inline-flex items-center gap-1 text-[11px] font-mono font-extrabold ${deltaColor}`}>
                       {isNeutral ? (
                         <Minus className="w-3.5 h-3.5" aria-hidden="true" />
-                      ) : item.delta > 0 ? (
+                      ) : item.delta! > 0 ? (
                         <ArrowUpRight className="w-3.5 h-3.5" aria-hidden="true" />
                       ) : (
                         <ArrowDownRight className="w-3.5 h-3.5" aria-hidden="true" />
                       )}
                       <span>
-                        {item.delta > 0 ? `+${item.delta}%` : `${item.delta}%`}
+                        {!hasDelta
+                          ? UNAVAILABLE_METRIC_LABEL_AR
+                          : item.delta! > 0
+                          ? `+${item.delta}%`
+                          : `${item.delta}%`}
                       </span>
                     </div>
                   </div>
@@ -284,7 +310,7 @@ export const ClassComparisonPanel: React.FC<ClassComparisonPanelProps> = ({
                   {benchmarks.topCritical.title}
                 </p>
                 <p className="text-xs font-mono font-bold text-emerald-700">
-                  {benchmarks.topCritical.critical}% · {benchmarks.topCritical.count} مشاركين
+                  {fmtPct(benchmarks.topCritical.critical)} · {benchmarks.topCritical.verifiedCount} مُتحقَّق منها
                 </p>
               </div>
 
@@ -297,7 +323,7 @@ export const ClassComparisonPanel: React.FC<ClassComparisonPanelProps> = ({
                   {benchmarks.highestNeed.title}
                 </p>
                 <p className="text-xs font-mono font-bold text-amber-700">
-                  خوف {benchmarks.highestNeed.fear}% · سطحي {benchmarks.highestNeed.shallow}%
+                  خوف {fmtPct(benchmarks.highestNeed.fear)} · سطحي {fmtPct(benchmarks.highestNeed.shallow)}
                 </p>
               </div>
 
@@ -368,11 +394,16 @@ export const ClassComparisonPanel: React.FC<ClassComparisonPanelProps> = ({
                         {row.sessionId} · {row.levelStream}
                       </span>
                     </td>
-                    <td className="p-3 text-center font-mono font-bold text-slate-800">{row.count}</td>
-                    <td className="p-3 text-center font-mono font-bold text-emerald-700">{row.critical}%</td>
-                    <td className="p-3 text-center font-mono font-bold text-blue-700">{row.curiosity}%</td>
-                    <td className="p-3 text-center font-mono font-bold text-rose-700">{row.fear}%</td>
-                    <td className="p-3 text-center font-mono font-bold text-indigo-700">{row.credibility}%</td>
+                    <td className="p-3 text-center font-mono font-bold text-slate-800">
+                      {row.verifiedCount}
+                      <span className="text-[10px] text-slate-400 font-normal block">
+                        من {row.receivedCount}
+                      </span>
+                    </td>
+                    <td className="p-3 text-center font-mono font-bold text-emerald-700">{fmtPct(row.critical)}</td>
+                    <td className="p-3 text-center font-mono font-bold text-blue-700">{fmtPct(row.curiosity)}</td>
+                    <td className="p-3 text-center font-mono font-bold text-rose-700">{fmtPct(row.fear)}</td>
+                    <td className="p-3 text-center font-mono font-bold text-indigo-700">{fmtPct(row.credibility)}</td>
                     <td className="p-3 text-center font-mono font-bold text-amber-700">{row.contradictionsCount}</td>
                     <td className="p-3 text-slate-600 max-w-[220px] truncate">{row.topObstacle}</td>
                   </tr>
@@ -396,25 +427,25 @@ export const ClassComparisonPanel: React.FC<ClassComparisonPanelProps> = ({
                     <p className="text-[11px] text-slate-500">{row.levelStream}</p>
                   </div>
                   <span className="text-xs font-mono font-black text-slate-700 bg-white px-2.5 py-1 rounded-lg border border-slate-200">
-                    {row.count} تلميذ
+                    {row.verifiedCount}/{row.receivedCount} مُتحقَّق
                   </span>
                 </div>
                 <div className="grid grid-cols-4 gap-2 text-center text-[11px]">
                   <div className="bg-white p-2 rounded-xl border border-slate-100">
                     <span className="text-slate-400 block">نقدي</span>
-                    <strong className="text-emerald-700 font-mono">{row.critical}%</strong>
+                    <strong className="text-emerald-700 font-mono">{fmtPct(row.critical)}</strong>
                   </div>
                   <div className="bg-white p-2 rounded-xl border border-slate-100">
                     <span className="text-slate-400 block">فضول</span>
-                    <strong className="text-blue-700 font-mono">{row.curiosity}%</strong>
+                    <strong className="text-blue-700 font-mono">{fmtPct(row.curiosity)}</strong>
                   </div>
                   <div className="bg-white p-2 rounded-xl border border-slate-100">
                     <span className="text-slate-400 block">خوف</span>
-                    <strong className="text-rose-700 font-mono">{row.fear}%</strong>
+                    <strong className="text-rose-700 font-mono">{fmtPct(row.fear)}</strong>
                   </div>
                   <div className="bg-white p-2 rounded-xl border border-slate-100">
                     <span className="text-slate-400 block">مصداقية</span>
-                    <strong className="text-indigo-700 font-mono">{row.credibility}%</strong>
+                    <strong className="text-indigo-700 font-mono">{fmtPct(row.credibility)}</strong>
                   </div>
                 </div>
                 <p className="text-[11px] text-slate-600">

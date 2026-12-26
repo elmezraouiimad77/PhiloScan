@@ -3570,10 +3570,11 @@ const handlePostSubmission = async (req: any, res: express.Response) => {
       (s: any) =>
         String(s.sessionId || s.session_id || '').toUpperCase().trim() === targetSessionId
     );
+    const verifiedSessionSubs = filterVerifiedSubmissionsForCohort(sessionSubs, targetSessionId);
     evaluateAndDispatchSessionNotifications({
       session: activeSession,
-      sessionSubmissions: sessionSubs,
-      latestSubmission: newSubmission,
+      sessionSubmissions: verifiedSessionSubs,
+      latestSubmission: verifiedSessionSubs.find((s: any) => s.id === newSubmission.id),
       onBroadcast: (tEmail, notif) => {
         broadcastRealtimeEvent(tEmail, 'notification:created', { notification: notif });
       }
@@ -6037,17 +6038,22 @@ app.post('/api/notifications/evaluate-session', requireTeacherOrAdminAuth, async
     const sessionSubs = submissions.filter(
       (s: any) => String(s.sessionId || s.session_id || '').toUpperCase().trim() === sessionId
     );
+    // Phase C1.3.2: Fail-closed — only server-verified HMAC submissions enter cohort notification evaluation.
+    const verifiedSessionSubs = filterVerifiedSubmissionsForCohort(sessionSubs, sessionId);
     const created = await evaluateAndDispatchSessionNotifications({
       session,
-      sessionSubmissions: sessionSubs,
-      latestSubmission: sessionSubs[0],
+      sessionSubmissions: verifiedSessionSubs,
+      latestSubmission: verifiedSessionSubs[0],
       onBroadcast: (tEmail, notif) => {
         broadcastRealtimeEvent(tEmail, 'notification:created', { notification: notif });
       }
     });
     res.json({
       success: true,
-      evaluatedCount: sessionSubs.length,
+      receivedCount: sessionSubs.length,
+      verifiedCount: verifiedSessionSubs.length,
+      excludedUnverifiedCount: Math.max(0, sessionSubs.length - verifiedSessionSubs.length),
+      evaluatedCount: verifiedSessionSubs.length,
       createdCount: created.length,
       notifications: created
     });
@@ -6056,6 +6062,30 @@ app.post('/api/notifications/evaluate-session', requireTeacherOrAdminAuth, async
     res.status(500).json({ error: 'تعذر تقييم المؤشرات التربوية للجلسة.' });
   }
 });
+
+function filterVerifiedSubmissionsForCohort(
+  submissions: StudentSubmission[],
+  sessionId: string
+): StudentSubmission[] {
+  const safeList = Array.isArray(submissions) ? submissions : [];
+  return safeList.filter((sub: any) => {
+    try {
+      if (!sub || !sub.signedEnvelope) return false;
+      const result = verifyAnalysisEnvelope({
+        envelope: sub.signedEnvelope,
+        submissionId: String(sub.id || ''),
+        sessionId: String(sub.sessionId || sub.session_id || sessionId || ''),
+        studentAuthUid: String(sub.studentAuthUid || sub.signedEnvelope?.studentAuthUid || ''),
+        answers: sub.answers,
+        analysis: sub.analysis,
+        consumeReplayNonce: false,
+      });
+      return result.valid === true && result.signatureIntegrity === 'valid';
+    } catch {
+      return false;
+    }
+  });
+}
 
 app.patch('/api/notifications/mark-all-read', requireTeacherOrAdminAuth, async (req: any, res) => {
   try {

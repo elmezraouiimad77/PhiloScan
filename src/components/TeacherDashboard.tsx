@@ -98,6 +98,10 @@ import {
   resolveSessionFormBinding,
 } from '../lib/sessionBinding';
 import { scrubProjectorSummary } from '../lib/classroomInsights';
+import {
+  selectSubmissionsForAggregation,
+  type SubmissionVerificationMap,
+} from '../lib/verifiedAnalytics';
 import ProfileGroupsPanel from './ProfileGroupsPanel';
 import { 
   ShieldCheck, 
@@ -591,7 +595,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
   const [specialty, setSpecialty] = useState('مادة الفلسفة');
   const [yearsOfExperience, setYearsOfExperience] = useState('');
   const [avatar, setAvatar] = useState('');
-  const [studentVerificationMap, setStudentVerificationMap] = useState<Record<string, AnalysisVerificationResponse>>({});
+  const [studentVerificationMap, setStudentVerificationMap] = useState<SubmissionVerificationMap>({});
   const [verifyingStudentId, setVerifyingStudentId] = useState<string | null>(null);
 
   // Dropdown search & Google simulation control states
@@ -3664,8 +3668,30 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
             : `حالة التوقيع: ${data.signatureIntegrity}`,
           data.valid ? 'success' : 'error'
         );
+      } else {
+        setStudentVerificationMap((prev) => ({
+          ...prev,
+          [sub.id]: {
+            valid: false,
+            signatureIntegrity: 'unavailable',
+            analysisOrigin: 'unknown',
+            reason: 'استجابة تحقق غير مكتملة من الخادم.',
+            checkedAt: new Date().toISOString(),
+          },
+        }));
+        showToast('تعذر التحقق من توقيع الخادم حالياً.', 'error');
       }
     } catch {
+      setStudentVerificationMap((prev) => ({
+        ...prev,
+        [sub.id]: {
+          valid: false,
+          signatureIntegrity: 'unavailable',
+          analysisOrigin: 'unknown',
+          reason: 'تعذر الاتصال بخادم التحقق.',
+          checkedAt: new Date().toISOString(),
+        },
+      }));
       showToast('تعذر الاتصال بخادم التحقق من التوقيع.', 'error');
     } finally {
       setVerifyingStudentId(null);
@@ -3986,10 +4012,19 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
     return subSessionId === normalizedSelectedSessionId;
   });
 
-  // Compute dynamic stats from the living database list
-  const totalStudents = submissionsForSelectedSession.length;
+  // Phase C1.3.2: Separate received submissions (always visible) from verified submissions (for aggregates)
+  const { eligible: verifiedSubmissionsForSelectedSession } = selectSubmissionsForAggregation(
+    submissionsForSelectedSession,
+    {
+      verificationMap: studentVerificationMap,
+      isSimulationData: useSimulationData,
+    }
+  );
+
+  // Compute dynamic aggregate stats strictly over verified submissions (fail-closed)
+  const totalStudents = verifiedSubmissionsForSelectedSession.length;
   const countByStyle = (style: ThinkingStyle) => {
-    return submissionsForSelectedSession.filter(s => {
+    return verifiedSubmissionsForSelectedSession.filter(s => {
       const currentCls = s.overriddenClassification || s.analysis.classification;
       return matchesThinkingStyleFilter(currentCls, style);
     }).length;
@@ -6644,7 +6679,9 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                     </div>
                     <div>
                       <span className="text-xs text-slate-400 block font-bold">معدل التفكير النقدي</span>
-                      <span className="text-2xl font-black text-slate-800 font-mono">{percentageByStyle('تفكير نقدي')}%</span>
+                      <span className="text-2xl font-black text-slate-800 font-mono">
+                        {totalStudents > 0 ? `${percentageByStyle('تفكير نقدي')}%` : 'غير متاح'}
+                      </span>
                     </div>
                   </div>
                 </div>
@@ -6657,6 +6694,8 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                   onSelectSession={(sid) => setSelectedSessionId(sid)}
                   onCreateSession={() => setShowCreateSession(true)}
                   isLoading={loading && sessions.length === 0 && submissions.length === 0}
+                  verificationMap={studentVerificationMap}
+                  isSimulationData={useSimulationData}
                   liveStatus={resolveLiveConnectionView({
                     isOnline: isBrowserOnline,
                     realtimeStatus,
@@ -7033,7 +7072,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
               let sumAxis4 = 0;
               let sumAxis5 = 0;
 
-              submissionsForSelectedSession.forEach(sub => {
+              verifiedSubmissionsForSelectedSession.forEach(sub => {
                 sumCritical += sub.analysis.metrics.criticalThinking || 0;
                 sumCuriosity += sub.analysis.metrics.cognitiveCuriosity || 0;
                 sumShallow += sub.analysis.metrics.shallowThinking || 0;
@@ -7101,8 +7140,8 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                 5: 0
               };
 
-              submissionsForSelectedSession.forEach(sub => {
-                const ans = sub.answers || sub.responses || {};
+              verifiedSubmissionsForSelectedSession.forEach(sub => {
+                const ans: Record<string, any> = sub.answers || sub.responses || {};
                 
                 // 1. Source of Idea
                 const src = ans.sourceOfIdea;
@@ -7724,7 +7763,11 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                       <div className="h-60 sm:h-72 w-full">
                         {(() => {
                           const comparisonData = sessions.map(sess => {
-                            const sessSubmissions = submissions.filter(sub => sub.session_id === sess.sessionId || sub.sessionId === sess.sessionId);
+                            const rawSessSubmissions = submissions.filter(sub => sub.session_id === sess.sessionId || sub.sessionId === sess.sessionId);
+                            const { eligible: sessSubmissions } = selectSubmissionsForAggregation(
+                              rawSessSubmissions,
+                              { verificationMap: studentVerificationMap, isSimulationData: useSimulationData }
+                            );
                             const total = sessSubmissions.length;
                             
                             const countStyle = (style: ThinkingStyle) => {
@@ -9006,7 +9049,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
             {teacherActiveTab === 'analytics' && (() => {
               const baseSubmissions = useSimulationData 
                 ? mockSimulationSubmissions 
-                : submissionsForSelectedSession;
+                : verifiedSubmissionsForSelectedSession;
 
               const totalCount = baseSubmissions.length;
 
@@ -9750,7 +9793,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                         {(() => {
                           const list = useSimulationData 
                             ? mockSimulationSubmissions 
-                            : (selectedSessionId === 'all' ? submissions : submissionsForSelectedSession);
+                            : verifiedSubmissionsForSelectedSession;
 
                           const dimensionNames = [
                             'التصور الفلسفي',
@@ -10069,6 +10112,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                     onToggleSimulationData={(enabled) => setUseSimulationData(enabled)}
                     onSelectStudent={(student) => openStudentDetails(student)}
                     onNavigateToSessions={() => setTeacherActiveTab('sessions')}
+                    verificationMap={studentVerificationMap}
                   />
 
                   {/* Philosophical Representation Profile Groups & One-Click Department Summary */}
@@ -10077,6 +10121,8 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                     submissions={useSimulationData ? mockSimulationSubmissions : submissionsForSelectedSession}
                     selectedSessionId={selectedSessionId}
                     teacherName={teacherSession?.fullName}
+                    verificationMap={studentVerificationMap}
+                    isSimulationData={useSimulationData}
                     onPrintSummary={() => triggerPrintReport('cohort')}
                   />
 
@@ -10084,6 +10130,8 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                   <ClassComparisonPanel
                     sessions={sessions}
                     submissions={useSimulationData ? mockSimulationSubmissions : submissions}
+                    verificationMap={studentVerificationMap}
+                    isSimulationData={useSimulationData}
                     onSelectSession={(sid) => openSessionReportDrawer(sid)}
                     onPrintCohortReport={() => triggerPrintReport('cohort')}
                   />
@@ -10206,7 +10254,11 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                               : null;
                           const scrubbedProj = scrubProjectorSummary(
                             useSimulationData ? mockSimulationSubmissions : submissionsForSelectedSession,
-                            activeProjSession
+                            activeProjSession,
+                            {
+                              verificationMap: studentVerificationMap,
+                              isSimulationData: useSimulationData,
+                            }
                           );
                           return (
                             <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4 text-right tabular-nums">
@@ -10220,10 +10272,10 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                                   </span>
                                   <div className="flex items-baseline justify-between gap-2 font-mono">
                                     <span className="text-2xl font-black text-white">
-                                      {grp.percentage}%
+                                      {scrubbedProj.hasVerifiedData ? `${grp.percentage}%` : 'غير متاح'}
                                     </span>
                                     <span className="text-xs font-bold text-slate-400">
-                                      {grp.count} مشاركة
+                                      {grp.count} مُتحقَّق
                                     </span>
                                   </div>
                                   <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
@@ -10872,6 +10924,8 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
                           useSimulationData ? mockSimulationSubmissions : submissions
                         }
                         useSimulationData={useSimulationData}
+                        verificationMap={studentVerificationMap}
+                        onVerificationMapChange={(nextMap) => setStudentVerificationMap(nextMap)}
                         onSessionChange={(sid) => {
                           setSelectedSessionId(sid);
                           setReportDrawerSessionId(sid);
@@ -12811,6 +12865,8 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
         selectedSessionId={selectedSessionId}
         teacherSession={teacherSession}
         violationEvents={sessionViolationEvents}
+        verificationMap={studentVerificationMap}
+        isSimulationData={useSimulationData}
       />
 
       <UserTutorial

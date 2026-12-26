@@ -9,6 +9,10 @@ import {
   normalizeSessionLifecycle,
   normalizeThinkingStyleKey,
 } from './domainContracts';
+import {
+  selectSubmissionsForAggregation,
+  type VerifiedAnalyticsOptions,
+} from './verifiedAnalytics';
 
 export type RepresentationScopeMode = 'active' | 'all';
 
@@ -93,11 +97,15 @@ export interface AggregatedRepresentationStats {
   closedSessionsCount: number;
   includedSessionsCount: number;
   totalSubmissionsCount: number;
+  receivedSubmissionsCount: number;
+  verifiedSubmissionsCount: number;
+  unverifiedSubmissionsCount: number;
   allScopeTotalSubmissionsCount: number;
+  allScopeReceivedSubmissionsCount: number;
   classificationSlices: ClassificationSlice[];
   nonZeroSlices: ClassificationSlice[];
   dominantStyle: ThinkingStyle | null;
-  dominantPercentage: number;
+  dominantPercentage: number | null;
   sessionBreakdown: SessionComparisonPoint[];
   hiddenSessionsCount: number;
 }
@@ -135,10 +143,15 @@ export function aggregateSessionRepresentations(
   sessions: DiagnosticSession[],
   submissions: StudentSubmission[],
   scope: RepresentationScopeMode = 'active',
-  maxSessionBars = 8
+  maxSessionBars = 8,
+  verificationOptions?: VerifiedAnalyticsOptions
 ): AggregatedRepresentationStats {
   const safeSessions = Array.isArray(sessions) ? sessions : [];
-  const safeSubmissions = Array.isArray(submissions) ? submissions : [];
+  const rawSubmissions = Array.isArray(submissions) ? submissions : [];
+  const { eligible: safeSubmissions, partition } = selectSubmissionsForAggregation(
+    rawSubmissions,
+    verificationOptions
+  );
 
   const activeSessions = safeSessions.filter(isSessionActive);
   const frozenSessionsCount = safeSessions.filter(
@@ -182,6 +195,19 @@ export function aggregateSessionRepresentations(
 
   let totalSubmissionsCount = 0;
   let allScopeTotalSubmissionsCount = 0;
+  let allScopeReceivedSubmissionsCount = 0;
+  let receivedSubmissionsCount = 0;
+
+  for (const sub of rawSubmissions) {
+    const style = resolveSubmissionStyle(sub);
+    if (!style) continue;
+    allScopeReceivedSubmissionsCount += 1;
+    const subSid = normalizeSid(sub.sessionId || sub.session_id);
+    const inTargetScope = scope === 'active' ? targetSessionMap.has(subSid) : true;
+    if (inTargetScope) {
+      receivedSubmissionsCount += 1;
+    }
+  }
 
   for (const sub of safeSubmissions) {
     const style = resolveSubmissionStyle(sub);
@@ -240,7 +266,7 @@ export function aggregateSessionRepresentations(
   const nonZeroSlices = classificationSlices.filter((s) => s.count > 0);
 
   let dominantStyle: ThinkingStyle | null = null;
-  let dominantPercentage = 0;
+  let dominantPercentage: number | null = null;
   if (totalSubmissionsCount > 0) {
     const sorted = [...classificationSlices].sort((a, b) => b.count - a.count);
     dominantStyle = sorted[0].style;
@@ -265,7 +291,11 @@ export function aggregateSessionRepresentations(
     closedSessionsCount,
     includedSessionsCount: targetSessions.length,
     totalSubmissionsCount,
+    receivedSubmissionsCount,
+    verifiedSubmissionsCount: totalSubmissionsCount,
+    unverifiedSubmissionsCount: Math.max(0, receivedSubmissionsCount - totalSubmissionsCount),
     allScopeTotalSubmissionsCount,
+    allScopeReceivedSubmissionsCount: Math.max(allScopeReceivedSubmissionsCount, partition.counts.received),
     classificationSlices,
     nonZeroSlices,
     dominantStyle,

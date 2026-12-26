@@ -108,7 +108,11 @@ test('buildRepresentationGroups clusters students accurately and handles empty i
     }),
   ];
 
-  const groups = buildRepresentationGroups(subs);
+  const groups = buildRepresentationGroups(subs, {
+    verificationMap: Object.fromEntries(
+      subs.map((s) => [s.id, { valid: true, signatureIntegrity: 'valid' as const }])
+    ),
+  });
   const critical = groups.find((g) => g.style === 'تفكير نقدي')!;
   const curiosity = groups.find((g) => g.style === 'فضول معرفي')!;
   const fear = groups.find((g) => g.style === 'خوف معرفي')!;
@@ -139,7 +143,13 @@ test('scrubProjectorSummary strictly omits all student names, emails, IDs, and r
   ];
   const sess = makeSession({ teacherEmail: secretEmail });
 
-  const scrubbed = scrubProjectorSummary(subs, sess);
+  const scrubbed = scrubProjectorSummary(subs, sess, {
+    verificationMap: {
+      PS_A_dummy: undefined,
+      PS_A_unused: undefined,
+      [subs[0].id]: { valid: true, signatureIntegrity: 'valid' },
+    },
+  });
   const serialized = JSON.stringify(scrubbed);
 
   assert.equal(scrubbed.totalCount, 1);
@@ -177,7 +187,11 @@ test('compareClassesOnSameForm computes exact A vs B deltas and blocks mismatche
     }),
   ];
 
-  const rows = buildClassComparisonRows(sessions, submissions);
+  const rows = buildClassComparisonRows(sessions, submissions, {
+    verificationMap: Object.fromEntries(
+      submissions.map((s) => [s.id, { valid: true, signatureIntegrity: 'valid' as const }])
+    ),
+  });
   const sameForm = compareClassesOnSameForm(rows, 'PS-A', 'PS-B');
   assert.ok(sameForm);
   assert.equal(sameForm.deltas.critical, 20);
@@ -190,10 +204,16 @@ test('compareClassesOnSameForm computes exact A vs B deltas and blocks mismatche
 });
 
 test('buildDepartmentSummaryTextAr creates Arabic meeting summary without leaking student names', () => {
+  const verifiedSub = makeSubmission({ studentName: 'اسم تلميذ خاص' });
   const summary = buildDepartmentSummaryTextAr(
     makeSession(),
-    [makeSubmission({ studentName: 'اسم تلميذ خاص' })],
-    'الأستاذ عماد'
+    [verifiedSub],
+    'الأستاذ عماد',
+    {
+      verificationMap: {
+        [verifiedSub.id]: { valid: true, signatureIntegrity: 'valid' },
+      },
+    }
   );
   assert.match(summary, /ملخص تنفيذي لاجتماع الشعبة/);
   assert.match(summary, /التفكير النقدي: 80%/);

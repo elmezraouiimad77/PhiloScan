@@ -17,12 +17,18 @@ import {
   buildDepartmentSummaryTextAr,
   buildRepresentationGroups,
 } from '../lib/classroomInsights';
+import {
+  selectSubmissionsForAggregation,
+  type SubmissionVerificationMap,
+} from '../lib/verifiedAnalytics';
 
 interface ProfileGroupsPanelProps {
   sessions: DiagnosticSession[];
   submissions: StudentSubmission[];
   selectedSessionId: string;
   teacherName?: string;
+  verificationMap?: SubmissionVerificationMap;
+  isSimulationData?: boolean;
   onPrintSummary: () => void;
 }
 
@@ -31,6 +37,8 @@ export const ProfileGroupsPanel: React.FC<ProfileGroupsPanelProps> = ({
   submissions,
   selectedSessionId,
   teacherName,
+  verificationMap,
+  isSimulationData = false,
   onPrintSummary,
 }) => {
   const [expandedStyle, setExpandedStyle] = useState<ThinkingStyle | null>(null);
@@ -44,11 +52,28 @@ export const ProfileGroupsPanel: React.FC<ProfileGroupsPanelProps> = ({
     [sessions, selectedSessionId]
   );
 
-  const groups = useMemo(() => buildRepresentationGroups(submissions), [submissions]);
-  const totalCount = submissions.length;
+  const verificationOptions = useMemo(
+    () => ({ verificationMap, isSimulationData }),
+    [verificationMap, isSimulationData]
+  );
+  const { partition } = useMemo(
+    () => selectSubmissionsForAggregation(submissions, verificationOptions),
+    [submissions, verificationOptions]
+  );
+  const groups = useMemo(
+    () => buildRepresentationGroups(submissions, verificationOptions),
+    [submissions, verificationOptions]
+  );
+  const totalCount = partition.counts.verified;
+  const receivedCount = partition.counts.received;
 
   const handleDownloadExecutiveSummary = () => {
-    const content = buildDepartmentSummaryTextAr(activeSession, submissions, teacherName);
+    const content = buildDepartmentSummaryTextAr(
+      activeSession,
+      submissions,
+      teacherName,
+      verificationOptions
+    );
     const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
@@ -76,7 +101,7 @@ export const ProfileGroupsPanel: React.FC<ProfileGroupsPanelProps> = ({
             <span>مجموعات التلاميذ حسب التمثلات الفلسفية</span>
           </h3>
           <p className="text-xs text-slate-500 leading-relaxed">
-            توزيع عملي لبناء فرق الحوار داخل القسم مع سؤال انطلاق مقترح لكل مجموعة. الأسماء مرئية للأستاذ فقط وتُحجب تماماً في وضع عرض القسم.
+            توزيع عملي لبناء فرق الحوار داخل القسم على أساس المشاركات المُتحقَّق منها فقط ({totalCount} من أصل {receivedCount} مستلمة). الأسماء مرئية للأستاذ فقط وتُحجب تماماً في وضع عرض القسم.
           </p>
         </div>
 
@@ -105,10 +130,14 @@ export const ProfileGroupsPanel: React.FC<ProfileGroupsPanelProps> = ({
       {totalCount === 0 ? (
         <div className="py-10 px-4 text-center rounded-2xl border border-dashed border-slate-200 bg-slate-50/70 space-y-1.5">
           <p className="text-sm font-extrabold text-slate-800">
-            لا توجد استجابات لتشكيل المجموعات بعد
+            {receivedCount > 0 && !isSimulationData
+              ? `تم استلام ${receivedCount} مشاركة — غير متاح لتشكيل المجموعات الموثوقة بعد`
+              : 'لا توجد استجابات لتشكيل المجموعات بعد'}
           </p>
           <p className="text-xs text-slate-500">
-            بمجرد تسليم التلاميذ لإجاباتهم، ستظهر المجموعات تلقائياً مع مقترحات فتح النقاش الصفي.
+            {receivedCount > 0 && !isSimulationData
+              ? 'لا تُحتسَب المشاركات غير المُتحقَّق منها في تشكيل مجموعات التمثلات. تحقق من توقيع الخادم أولاً من التقرير التحليلي.'
+              : 'بمجرد تسليم التلاميذ لإجاباتهم والتحقق منها، ستظهر المجموعات تلقائياً مع مقترحات فتح النقاش الصفي.'}
           </p>
         </div>
       ) : (

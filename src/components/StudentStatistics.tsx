@@ -32,6 +32,10 @@ import {
   Heart,
 } from 'lucide-react';
 import { DiagnosticSession, StudentSubmission } from '../types';
+import {
+  selectSubmissionsForAggregation,
+  type SubmissionVerificationMap,
+} from '../lib/verifiedAnalytics';
 
 export type PhilosophicalConceptKey = 'freedom' | 'nature' | 'critical' | 'affective';
 export type ChartViewMode = 'bar' | 'pie' | 'radar';
@@ -54,6 +58,7 @@ interface StudentStatisticsProps {
   onToggleSimulationData: (enabled: boolean) => void;
   onSelectStudent: (student: StudentSubmission) => void;
   onNavigateToSessions?: () => void;
+  verificationMap?: SubmissionVerificationMap;
 }
 
 interface ChartBucketItem {
@@ -377,13 +382,14 @@ export const StudentStatistics: React.FC<StudentStatisticsProps> = ({
   onToggleSimulationData,
   onSelectStudent,
   onNavigateToSessions,
+  verificationMap,
 }) => {
   const [activeConcept, setActiveConcept] = useState<PhilosophicalConceptKey>('freedom');
   const [chartMode, setChartMode] = useState<ChartViewMode>('bar');
   const [compareWithSimulation, setCompareWithSimulation] = useState<boolean>(true);
   const [selectedCategoryKey, setSelectedCategoryKey] = useState<string | null>(null);
 
-  const sessionFilteredSubmissions = useMemo(() => {
+  const sessionReceivedSubmissions = useMemo(() => {
     if (useSimulationData) return simulationSubmissions;
     if (selectedSessionId === 'all') return submissions;
     const normalizedSelected = String(selectedSessionId || '').toUpperCase().trim();
@@ -392,6 +398,15 @@ export const StudentStatistics: React.FC<StudentStatisticsProps> = ({
       return subSid === normalizedSelected;
     });
   }, [submissions, simulationSubmissions, selectedSessionId, useSimulationData]);
+
+  const { eligible: sessionFilteredSubmissions, partition } = useMemo(
+    () =>
+      selectSubmissionsForAggregation(sessionReceivedSubmissions, {
+        verificationMap,
+        isSimulationData: useSimulationData,
+      }),
+    [sessionReceivedSubmissions, verificationMap, useSimulationData]
+  );
 
   const bucketData: ChartBucketItem[] = useMemo(() => {
     const definitions = CONCEPT_CATEGORIES[activeConcept];
@@ -474,6 +489,7 @@ export const StudentStatistics: React.FC<StudentStatisticsProps> = ({
 
   const activeSessionObj = sessions.find((s) => s.sessionId === selectedSessionId);
   const sampleSize = sessionFilteredSubmissions.length;
+  const receivedSampleSize = partition.counts.received;
 
   return (
     <section
@@ -492,7 +508,9 @@ export const StudentStatistics: React.FC<StudentStatisticsProps> = ({
               <span className="hidden sm:inline">{activeConceptMeta.subtitle}</span>
               <span className="hidden sm:inline" aria-hidden="true">·</span>
               <span className="font-mono tabular-nums font-bold text-slate-700">
-                العينة: {sampleSize} تلميذ
+                {useSimulationData
+                  ? `العينة (محاكاة): ${sampleSize} تلميذ`
+                  : `المُتحقَّق منها: ${sampleSize} من أصل ${receivedSampleSize} مستلمة`}
               </span>
               <span aria-hidden="true">·</span>
               <span className="truncate max-w-full">
@@ -623,10 +641,14 @@ export const StudentStatistics: React.FC<StudentStatisticsProps> = ({
           </div>
           <div className="space-y-1 max-w-md mx-auto">
             <h4 className="text-sm font-black text-slate-800">
-              لا توجد إجابات مسجلة لهذا الفصل لعرض توزيع التمثلات
+              {receivedSampleSize > 0 && !useSimulationData
+                ? `تم استلام ${receivedSampleSize} مشاركة — التحليلات غير متاحة بعد التحقق الصارم`
+                : 'لا توجد إجابات مسجلة لهذا الفصل لعرض توزيع التمثلات'}
             </h4>
             <p className="text-xs text-slate-500 leading-relaxed">
-              عندما يرسل التلاميذ استماراتهم في هذا الفصل ستظهر تلقائياً خرائط تمثلاتهم الفلسفية هنا. يمكنك أيضاً تفعيل بيانات المحاكاة لاستكشاف الرسوم البيانية فوراً.
+              {receivedSampleSize > 0 && !useSimulationData
+                ? 'المشاركات المستلمة تبقى محفوظة للأستاذ ولا تدخل في الرسوم البيانية أو النسب قبل التحقق التشفيري من توقيع الخادم.'
+                : 'عندما يرسل التلاميذ استماراتهم في هذا الفصل ويُتحقَّق منها ستظهر تلقائياً خرائط تمثلاتهم الفلسفية هنا. يمكنك أيضاً تفعيل بيانات المحاكاة لاستكشاف الرسوم البيانية فوراً.'}
             </p>
           </div>
           <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-center gap-3 pt-2">

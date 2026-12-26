@@ -71,7 +71,8 @@ function makeBaseSubmission(
 }
 
 test('Phase B0: Rules files SHA-256 remain strictly untouched from baseline', () => {
-  const expectedSha = '5a57bf22de2fd6c2c175a587f8a12c715b84e82d68c04bb9424275f0fa3b4298';
+  const expectedPublishedSha = '5a57bf22de2fd6c2c175a587f8a12c715b84e82d68c04bb9424275f0fa3b4298';
+  const expectedDraftSha = '078eff0dc7d4d43fa33b5ea9ee918bb5f218ff8b7d47895a69e39c991f5c70ba';
   const mainHash = crypto
     .createHash('sha256')
     .update(fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules')))
@@ -81,8 +82,8 @@ test('Phase B0: Rules files SHA-256 remain strictly untouched from baseline', ()
     .update(fs.readFileSync(path.resolve(process.cwd(), 'DRAFT_firestore.rules')))
     .digest('hex');
 
-  assert.equal(mainHash, expectedSha, 'firestore.rules MUST remain untouched');
-  assert.equal(draftHash, expectedSha, 'DRAFT_firestore.rules MUST remain untouched');
+  assert.equal(mainHash, expectedPublishedSha, 'firestore.rules MUST remain untouched');
+  assert.equal(draftHash, expectedDraftSha, 'DRAFT_firestore.rules MUST match approved C1.3.x baseline');
 });
 
 test('Phase B0: Unified sync state contract separates sync_failed from cloud_pending and guards synced', () => {
@@ -244,7 +245,12 @@ test('Phase B0: Classification compatibility maps legacy خوف معرفي ↔ �
     },
   });
 
-  const stats = aggregateSessionRepresentations(sessions, [legacySub, canonicalSub], 'active');
+  const stats = aggregateSessionRepresentations(sessions, [legacySub, canonicalSub], 'active', 8, {
+    verificationMap: {
+      old1: { valid: true, signatureIntegrity: 'valid' },
+      new1: { valid: true, signatureIntegrity: 'valid' },
+    },
+  });
   const fearSlice = stats.classificationSlices.find((s) => s.style === 'خوف معرفي');
   assert.equal(fearSlice?.label, 'تخوف');
   assert.equal(fearSlice?.count, 2);

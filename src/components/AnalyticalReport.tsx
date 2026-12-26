@@ -41,6 +41,17 @@ import {
 import { auth, getTeacherRequestHeaders } from '../lib/firebase';
 import { subscribeSessionSubmissionsFirestore } from '../lib/firestoreSync';
 import { exportSubmissionsToCsv } from '../lib/csvExport';
+import {
+  UNAVAILABLE_METRIC_LABEL_AR,
+  buildVerificationDenominatorLabelAr,
+  formatVerifiedMetric,
+  getVerificationBadgeClass,
+  getVerificationStatusLabelAr,
+  partitionSubmissionsByVerification,
+  resolveSubmissionVerificationStatus,
+  selectSubmissionsForAggregation,
+  type SubmissionVerificationMap,
+} from '../lib/verifiedAnalytics';
 import { AnalysisVerificationResponse, DiagnosticSession, StudentSubmission, ThinkingStyle } from '../types';
 
 interface AnalyticalReportProps {
@@ -49,6 +60,8 @@ interface AnalyticalReportProps {
   sessions: DiagnosticSession[];
   fallbackSubmissions: StudentSubmission[];
   useSimulationData?: boolean;
+  verificationMap?: SubmissionVerificationMap;
+  onVerificationMapChange?: (map: SubmissionVerificationMap) => void;
   onSessionChange?: (sessionId: string) => void;
   onSelectStudent?: (student: StudentSubmission) => void;
   onPrintReport?: () => void;
@@ -103,6 +116,8 @@ export default function AnalyticalReport({
   sessions,
   fallbackSubmissions,
   useSimulationData = false,
+  verificationMap: externalVerificationMap,
+  onVerificationMapChange,
   onSessionChange,
   onSelectStudent,
   onPrintReport,
@@ -122,9 +137,29 @@ export default function AnalyticalReport({
   const [chartMode, setChartMode] = useState<ChartMode>('bar');
   const [sortField, setSortField] = useState<SortField>('recent');
   const [sortDirection, setSortDirection] = useState<SortDirection>('desc');
-  const [verificationMap, setVerificationMap] = useState<Record<string, AnalysisVerificationResponse>>({});
+  const [localVerificationMap, setLocalVerificationMap] = useState<SubmissionVerificationMap>({});
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
+  const [isBatchVerifying, setIsBatchVerifying] = useState<boolean>(false);
   const [verificationBanner, setVerificationBanner] = useState<AnalysisVerificationResponse | null>(null);
+  const autoVerifiedAttemptRef = React.useRef<Set<string>>(new Set());
+
+  const effectiveVerificationMap: SubmissionVerificationMap = useMemo(
+    () => ({
+      ...(externalVerificationMap || {}),
+      ...localVerificationMap,
+    }),
+    [externalVerificationMap, localVerificationMap]
+  );
+
+  const updateVerificationEntry = (subId: string, entry: SubmissionVerificationMap[string]) => {
+    setLocalVerificationMap((prev) => {
+      const next = { ...prev, [subId]: entry };
+      if (onVerificationMapChange) {
+        onVerificationMapChange({ ...(externalVerificationMap || {}), ...next });
+      }
+      return next;
+    });
+  };
 
   const handleVerifySignature = async (sub: StudentSubmission) => {
     if (!sub?.id) return;
@@ -143,21 +178,27 @@ export default function AnalyticalReport({
       });
       const data = (await res.json()) as AnalysisVerificationResponse;
       if (data && data.signatureIntegrity) {
-        setVerificationMap((prev) => ({ ...prev, [sub.id]: data }));
+        updateVerificationEntry(sub.id, data);
         setVerificationBanner(data);
+      } else {
+        updateVerificationEntry(sub.id, {
+          valid: false,
+          signatureIntegrity: 'unavailable',
+          analysisOrigin: 'unknown',
+          reason: 'استجابة تحقق غير مكتملة من الخادم.',
+          contentTruthNote: 'لم يُثبَت التحقق بعد؛ تُستبعَد المشاركة من المؤشرات الموثوقة.',
+          checkedAt: new Date().toISOString(),
+        });
       }
     } catch {
-      setVerificationMap((prev) => ({
-        ...prev,
-        [sub.id]: {
-          valid: false,
-          signatureIntegrity: 'invalid',
-          analysisOrigin: 'unknown',
-          reason: 'تعذر الاتصال بخادم التحقق.',
-          contentTruthNote: 'التحقق يؤكد سلامة التوقيع فقط.',
-          checkedAt: new Date().toISOString(),
-        },
-      }));
+      updateVerificationEntry(sub.id, {
+        valid: false,
+        signatureIntegrity: 'unavailable',
+        analysisOrigin: 'unknown',
+        reason: 'تعذر الاتصال بخادم التحقق.',
+        contentTruthNote: 'التحقق غير متاح حالياً؛ لا تُحتسَب هذه المشاركة ضمن التحليلات الموثوقة.',
+        checkedAt: new Date().toISOString(),
+      });
     } finally {
       setVerifyingId(null);
     }
@@ -238,8 +279,97 @@ export default function AnalyticalReport({
     );
   }, [useSimulationData, scopedFallback, cloudSubmissions, activeSessionId]);
 
+  // Automatically verify unverified visible submissions via server endpoint (fail-closed)
+  useEffect(() => {
+    if (useSimulationData || mergedSubmissions.length === 0) return;
+    const pendingSubs = mergedSubmissions.filter((sub) => {
+      if (!sub?.id) return false;
+      if (Object.prototype.hasOwnProperty.call(effectiveVerificationMap, sub.id)) return false;
+      if (autoVerifiedAttemptRef.current.has(sub.id)) return false;
+      return true;
+    });
+    if (pendingSubs.length === 0) return;
+
+    let cancelled = false;
+    pendingSubs.forEach((s) => autoVerifiedAttemptRef.current.add(s.id));
+
+    (async () => {
+      setIsBatchVerifying(true);
+      try {
+        const headers = await getTeacherRequestHeaders(undefined, {
+          'Content-Type': 'application/json',
+        });
+        const updates: SubmissionVerificationMap = {};
+        await Promise.all(
+          pendingSubs.map(async (sub) => {
+            try {
+              const res = await fetch(`/api/submissions/${encodeURIComponent(sub.id)}/verify-analysis`, {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({
+                  submission: sub,
+                  envelope: sub.signedEnvelope,
+                }),
+              });
+              const data = (await res.json()) as AnalysisVerificationResponse;
+              if (data && data.signatureIntegrity) {
+                updates[sub.id] = data;
+              } else {
+                updates[sub.id] = {
+                  valid: false,
+                  signatureIntegrity: 'unavailable',
+                  analysisOrigin: 'unknown',
+                  reason: 'تعذر قراءة نتيجة التحقق من الخادم.',
+                  checkedAt: new Date().toISOString(),
+                };
+              }
+            } catch {
+              updates[sub.id] = {
+                valid: false,
+                signatureIntegrity: 'unavailable',
+                analysisOrigin: 'unknown',
+                reason: 'تعذر الاتصال بخادم التحقق.',
+                checkedAt: new Date().toISOString(),
+              };
+            }
+          })
+        );
+        if (!cancelled && Object.keys(updates).length > 0) {
+          setLocalVerificationMap((prev) => {
+            const next = { ...prev, ...updates };
+            if (onVerificationMapChange) {
+              onVerificationMapChange({ ...(externalVerificationMap || {}), ...next });
+            }
+            return next;
+          });
+        }
+      } finally {
+        if (!cancelled) setIsBatchVerifying(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [mergedSubmissions, useSimulationData, refreshNonce]);
+
+  const verificationPartition = useMemo(
+    () => partitionSubmissionsByVerification(mergedSubmissions, effectiveVerificationMap),
+    [mergedSubmissions, effectiveVerificationMap]
+  );
+
   const analytics = useMemo(() => {
-    const total = mergedSubmissions.length;
+    const { eligible: verifiedPool, partition } = selectSubmissionsForAggregation(
+      mergedSubmissions,
+      {
+        verificationMap: effectiveVerificationMap,
+        isSimulationData: useSimulationData,
+      }
+    );
+    const total = verifiedPool.length;
+    const receivedTotal = partition.counts.received;
+    const unverifiedTotal = partition.counts.unverified;
+    const hasVerifiedData = total > 0;
     const stylesOrder: ThinkingStyle[] = [
       'تفكير نقدي',
       'فضول معرفي',
@@ -260,7 +390,7 @@ export default function AnalyticalReport({
     let criticalSum = 0;
     let reliabilitySum = 0;
 
-    mergedSubmissions.forEach((sub) => {
+    verifiedPool.forEach((sub) => {
       const style = (sub.overriddenClassification ||
         sub.analysis?.classification ||
         'تفكير سطحي') as ThinkingStyle;
@@ -280,7 +410,7 @@ export default function AnalyticalReport({
 
     const distribution = stylesOrder.map((style) => {
       const count = styleCounts[style];
-      const percentage = total > 0 ? Math.round((count / total) * 100) : 0;
+      const percentage = hasVerifiedData ? Math.round((count / total) * 100) : null;
       return {
         style,
         name: style,
@@ -291,48 +421,60 @@ export default function AnalyticalReport({
       };
     });
 
-    const dominant = distribution.reduce(
-      (best, cur) => (cur.count > best.count ? cur : best),
-      distribution[0]
-    );
+    const dominant = hasVerifiedData
+      ? distribution.reduce(
+          (best, cur) => (cur.count > best.count ? cur : best),
+          distribution[0]
+        )
+      : null;
+
+    const avgCritical: number | null = hasVerifiedData ? Math.round(criticalSum / total) : null;
+    const avgCuriosity: number | null = hasVerifiedData ? Math.round(curiositySum / total) : null;
+    const avgShallow: number | null = hasVerifiedData ? Math.round(shallowSum / total) : null;
+    const avgFear: number | null = hasVerifiedData ? Math.round(fearSum / total) : null;
+    const avgReliability: number | null = hasVerifiedData ? Math.round(reliabilitySum / total) : null;
 
     const dimensions = [
       {
         key: 'critical',
         dimension: 'التفكير النقدي',
-        average: total > 0 ? Math.round(criticalSum / total) : 0,
+        average: avgCritical,
         color: '#059669',
       },
       {
         key: 'curiosity',
         dimension: 'الفضول المعرفي',
-        average: total > 0 ? Math.round(curiositySum / total) : 0,
+        average: avgCuriosity,
         color: '#4F46E5',
       },
       {
         key: 'shallow',
         dimension: 'التفكير السطحي',
-        average: total > 0 ? Math.round(shallowSum / total) : 0,
+        average: avgShallow,
         color: '#D97706',
       },
       {
         key: 'fear',
         dimension: 'الخوف المعرفي',
-        average: total > 0 ? Math.round(fearSum / total) : 0,
+        average: avgFear,
         color: '#DC2626',
       },
     ];
 
     return {
       total,
-      avgCritical: total > 0 ? Math.round(criticalSum / total) : 0,
-      avgCuriosity: total > 0 ? Math.round(curiositySum / total) : 0,
-      avgReliability: total > 0 ? Math.round(reliabilitySum / total) : 0,
+      receivedTotal,
+      unverifiedTotal,
+      hasVerifiedData,
+      counts: partition.counts,
+      avgCritical,
+      avgCuriosity,
+      avgReliability,
       dominantStyle: dominant,
       distribution,
       dimensions,
     };
-  }, [mergedSubmissions]);
+  }, [mergedSubmissions, effectiveVerificationMap, useSimulationData]);
 
   const handleSort = (field: SortField) => {
     if (sortField === field) {
@@ -489,12 +631,15 @@ export default function AnalyticalReport({
 
           <button
             type="button"
-            onClick={() => setRefreshNonce((n) => n + 1)}
-            disabled={isLoading || useSimulationData}
+            onClick={() => {
+              autoVerifiedAttemptRef.current.clear();
+              setRefreshNonce((n) => n + 1);
+            }}
+            disabled={isLoading || isBatchVerifying || useSimulationData}
             className="min-h-[40px] px-3.5 py-2 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 text-xs font-bold rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
-            <span>تحديث</span>
+            <RefreshCw className={`w-3.5 h-3.5 ${isLoading || isBatchVerifying ? 'animate-spin' : ''}`} />
+            <span>{isBatchVerifying ? 'جاري التحقق' : 'تحديث'}</span>
           </button>
 
           <button
@@ -503,7 +648,8 @@ export default function AnalyticalReport({
             onClick={() =>
               exportSubmissionsToCsv(
                 filteredRows,
-                `philoscan_${activeSessionId === 'all' ? 'all_sessions' : activeSessionId}_${new Date().toISOString().slice(0, 10)}.csv`
+                `philoscan_${activeSessionId === 'all' ? 'all_sessions' : activeSessionId}_${new Date().toISOString().slice(0, 10)}.csv`,
+                effectiveVerificationMap
               )
             }
             className="min-h-[40px] px-3.5 py-2 bg-white hover:bg-slate-50 border border-slate-200 disabled:opacity-50 text-slate-800 text-xs font-bold rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
@@ -514,7 +660,7 @@ export default function AnalyticalReport({
 
           <button
             type="button"
-            disabled={analytics.total === 0}
+            disabled={analytics.receivedTotal === 0}
             onClick={() => (onPrintReport ? onPrintReport() : window.print())}
             className="min-h-[40px] px-4 py-2 bg-slate-900 hover:bg-slate-800 disabled:bg-slate-200 disabled:text-slate-400 text-white text-xs font-bold rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
           >
@@ -549,7 +695,7 @@ export default function AnalyticalReport({
       )}
 
       {/* Loading Skeleton State */}
-      {isLoading && analytics.total === 0 ? (
+      {isLoading && analytics.receivedTotal === 0 ? (
         <div className="space-y-6 animate-pulse">
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
             {[1, 2, 3, 4].map((idx) => (
@@ -562,7 +708,7 @@ export default function AnalyticalReport({
           </div>
           <div className="h-48 bg-slate-100 border border-slate-200 rounded-xl" />
         </div>
-      ) : analytics.total === 0 ? (
+      ) : analytics.receivedTotal === 0 ? (
         /* Empty State */
         <div className="border border-dashed border-slate-300 rounded-xl py-12 px-4 text-center space-y-3 bg-slate-50/50">
           <div className="w-12 h-12 mx-auto rounded-xl bg-white border border-slate-200 flex items-center justify-center text-slate-400">
@@ -597,18 +743,37 @@ export default function AnalyticalReport({
         </div>
       ) : (
         <>
+          {/* Explicit Integrity Notice separating received vs verified counts */}
+          {!useSimulationData && (
+            <div className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 text-slate-800 font-bold">
+                <ShieldCheck className={`w-4 h-4 shrink-0 ${analytics.hasVerifiedData ? 'text-emerald-600' : 'text-amber-600'}`} />
+                <span>
+                  {buildVerificationDenominatorLabelAr(analytics.total, analytics.receivedTotal, useSimulationData)}
+                </span>
+              </div>
+              {analytics.unverifiedTotal > 0 && (
+                <span className="text-[11px] font-bold text-amber-800">
+                  مستبعدة من المتوسطات والنسب: {analytics.unverifiedTotal} (تبقى ظاهرة في الجدول للمراجعة)
+                </span>
+              )}
+            </div>
+          )}
+
           {/* 1. 4-Column Summary KPIs Strip */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <div className="bg-slate-50/70 border border-slate-200 rounded-xl p-4 space-y-1.5">
               <div className="flex items-center justify-between text-xs text-slate-500 font-bold">
-                <span>إجمالي المشاركات</span>
+                <span>{useSimulationData ? 'إجمالي المشاركات (محاكاة)' : 'المشاركات المستلمة / المُتحقَّق منها'}</span>
                 <Users className="w-4 h-4 text-slate-400" />
               </div>
               <p className="text-2xl font-black text-slate-900 font-mono tabular-nums">
-                {analytics.total}
+                {useSimulationData ? analytics.receivedTotal : `${analytics.total} / ${analytics.receivedTotal}`}
               </p>
               <p className="text-[11px] text-slate-500">
-                تلميذ(ة) في نطاق التقرير
+                {useSimulationData
+                  ? 'بيانات محاكاة نموذجية غير حقيقية'
+                  : `غير مُتحقَّق منها: ${analytics.unverifiedTotal} مشاركة`}
               </p>
             </div>
 
@@ -618,10 +783,12 @@ export default function AnalyticalReport({
                 <Brain className="w-4 h-4 text-emerald-600" />
               </div>
               <p className="text-2xl font-black text-slate-900 font-mono tabular-nums">
-                {analytics.avgCritical}%
+                {formatVerifiedMetric(analytics.avgCritical, analytics.total)}
               </p>
               <p className="text-[11px] text-emerald-700 font-semibold">
-                {analytics.avgCritical >= 70
+                {analytics.avgCritical === null
+                  ? 'لا توجد مشاركات مُتحقَّق منها لحساب المعدل'
+                  : analytics.avgCritical >= 70
                   ? 'مستوى حجاجي متقدم'
                   : analytics.avgCritical >= 50
                   ? 'استعداد متوسط للتحليل'
@@ -635,10 +802,12 @@ export default function AnalyticalReport({
                 <Compass className="w-4 h-4 text-indigo-600" />
               </div>
               <p className="text-lg font-black text-slate-900 truncate">
-                {analytics.dominantStyle.name}
+                {analytics.dominantStyle ? analytics.dominantStyle.name : UNAVAILABLE_METRIC_LABEL_AR}
               </p>
               <p className="text-[11px] text-slate-500 font-mono tabular-nums">
-                {analytics.dominantStyle.count} تلاميذ ({analytics.dominantStyle.percentage}%)
+                {analytics.dominantStyle
+                  ? `${analytics.dominantStyle.count} من أصل ${analytics.total} (${analytics.dominantStyle.percentage}%)`
+                  : 'يُحتسب بعد التحقق من توقيع الخادم'}
               </p>
             </div>
 
@@ -648,7 +817,7 @@ export default function AnalyticalReport({
                 <ShieldCheck className="w-4 h-4 text-slate-500" />
               </div>
               <p className="text-2xl font-black text-slate-900 font-mono tabular-nums">
-                {analytics.avgReliability}%
+                {formatVerifiedMetric(analytics.avgReliability, analytics.total)}
               </p>
               <p className="text-[11px] text-slate-500">
                 مؤشر استرشادي للمراقبة فقط وليس حكماً تلقائياً
@@ -760,7 +929,10 @@ export default function AnalyticalReport({
                       <span className="truncate">{item.style}</span>
                     </div>
                     <div className="font-mono tabular-nums text-slate-900 font-black">
-                      {item.count} <span className="text-slate-400 font-normal">({item.percentage}%)</span>
+                      {item.count}{' '}
+                      <span className="text-slate-400 font-normal">
+                        ({item.percentage === null ? UNAVAILABLE_METRIC_LABEL_AR : `${item.percentage}%`})
+                      </span>
                     </div>
                   </div>
                 ))}
@@ -774,39 +946,47 @@ export default function AnalyticalReport({
                   مقارنة متوسطات الأبعاد المعرفية
                 </h4>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  متوسط درجات الفوج من 100 عبر المؤشرات الأربعة
+                  {analytics.hasVerifiedData
+                    ? `متوسط درجات الفوج من 100 (${analytics.total} مشاركة مُتحقَّق منها)`
+                    : 'غير متاح — بانتظار التحقق من توقيع الخادم'}
                 </p>
               </div>
 
-              <div className="h-56 w-full" dir="ltr">
-                <ResponsiveContainer width="100%" height="100%">
-                  <RadarChart
-                    cx="50%"
-                    cy="50%"
-                    outerRadius="72%"
-                    data={analytics.dimensions}
-                  >
-                    <PolarGrid stroke="#E2E8F0" />
-                    <PolarAngleAxis
-                      dataKey="dimension"
-                      tick={{ fontSize: 11, fill: '#334155', fontWeight: 700 }}
-                    />
-                    <PolarRadiusAxis
-                      angle={30}
-                      domain={[0, 100]}
-                      tick={{ fontSize: 10, fill: '#94A3B8' }}
-                    />
-                    <Radar
-                      name="متوسط الجلسة"
-                      dataKey="average"
-                      stroke="#4F46E5"
-                      fill="#4F46E5"
-                      fillOpacity={0.22}
-                    />
-                    <Tooltip formatter={(val: any) => [`${val}%`, 'المتوسط']} />
-                  </RadarChart>
-                </ResponsiveContainer>
-              </div>
+              {analytics.hasVerifiedData ? (
+                <div className="h-56 w-full" dir="ltr">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <RadarChart
+                      cx="50%"
+                      cy="50%"
+                      outerRadius="72%"
+                      data={analytics.dimensions.map((d) => ({ ...d, average: d.average ?? 0 }))}
+                    >
+                      <PolarGrid stroke="#E2E8F0" />
+                      <PolarAngleAxis
+                        dataKey="dimension"
+                        tick={{ fontSize: 11, fill: '#334155', fontWeight: 700 }}
+                      />
+                      <PolarRadiusAxis
+                        angle={30}
+                        domain={[0, 100]}
+                        tick={{ fontSize: 10, fill: '#94A3B8' }}
+                      />
+                      <Radar
+                        name="متوسط الجلسة"
+                        dataKey="average"
+                        stroke="#4F46E5"
+                        fill="#4F46E5"
+                        fillOpacity={0.22}
+                      />
+                      <Tooltip formatter={(val: any) => [`${val}%`, 'المتوسط']} />
+                    </RadarChart>
+                  </ResponsiveContainer>
+                </div>
+              ) : (
+                <div className="h-56 w-full rounded-xl border border-dashed border-slate-200 bg-slate-50/70 flex items-center justify-center p-4 text-center text-xs font-bold text-slate-500">
+                  لا تتوفر مشاركات مُتحقَّق منها لعرض مخطط الأبعاد المعرفية حالياً.
+                </div>
+              )}
 
               <div className="space-y-2 pt-2 border-t border-slate-100">
                 {analytics.dimensions.map((dim) => (
@@ -818,13 +998,13 @@ export default function AnalyticalReport({
                       <div
                         className="h-full rounded-full transition-all duration-300"
                         style={{
-                          width: `${dim.average}%`,
+                          width: `${dim.average ?? 0}%`,
                           backgroundColor: dim.color,
                         }}
                       />
                     </div>
-                    <span className="w-11 text-left font-mono tabular-nums font-black text-slate-900 shrink-0">
-                      {dim.average}%
+                    <span className="w-16 text-left font-mono tabular-nums font-black text-slate-900 shrink-0">
+                      {formatVerifiedMetric(dim.average, analytics.total)}
                     </span>
                   </div>
                 ))}
@@ -840,7 +1020,7 @@ export default function AnalyticalReport({
                   جدول نتائج التلاميذ والتوصيات التربوية
                 </h4>
                 <p className="text-xs text-slate-500 mt-0.5 font-mono tabular-nums">
-                  عرض {filteredRows.length} من أصل {analytics.total} مشاركة
+                  عرض {filteredRows.length} من أصل {analytics.receivedTotal} مشاركة مستلمة ({analytics.total} مُتحقَّق منها)
                 </p>
               </div>
 
@@ -1052,45 +1232,32 @@ export default function AnalyticalReport({
                           </td>
                           <td className="py-3 px-4 text-left whitespace-nowrap">
                             <div className="inline-flex items-center gap-1.5">
-                              {!useSimulationData && (
-                                <button
-                                  type="button"
-                                  disabled={verifyingId === sub.id}
-                                  onClick={() => handleVerifySignature(sub)}
-                                  title={
-                                    verificationMap[sub.id]?.contentTruthNote ||
-                                    'تحقق تشفيري من سلامة التوقيع ومصدر التحليل دون حفظه في Firestore'
-                                  }
-                                  className={`inline-flex items-center gap-1 px-2 py-1.5 border rounded-lg text-[11px] font-bold transition-colors cursor-pointer ${
-                                    verificationMap[sub.id]?.valid
-                                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                                      : verificationMap[sub.id]
-                                      ? 'bg-rose-50 border-rose-200 text-rose-800'
-                                      : 'bg-white hover:bg-slate-100 border-slate-200 text-slate-700'
-                                  }`}
-                                >
-                                  {verifyingId === sub.id ? (
-                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                  ) : verificationMap[sub.id]?.valid ? (
-                                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                                  ) : (
-                                    <ShieldCheck className="w-3.5 h-3.5 text-indigo-600" />
-                                  )}
-                                  <span>
-                                    {verificationMap[sub.id]?.valid
-                                      ? 'توقيع سليم'
-                                      : verificationMap[sub.id]?.signatureIntegrity === 'unsigned'
-                                      ? 'غير موقّع'
-                                      : verificationMap[sub.id]?.signatureIntegrity === 'tampered'
-                                      ? 'تم التلاعب'
-                                      : verificationMap[sub.id]?.signatureIntegrity === 'replayed'
-                                      ? 'معاد التشغيل'
-                                      : verificationMap[sub.id]
-                                      ? 'غير صالح'
-                                      : 'فحص التوقيع'}
-                                  </span>
-                                </button>
-                              )}
+                              {!useSimulationData && (() => {
+                                const rowStatus = resolveSubmissionVerificationStatus(sub, effectiveVerificationMap);
+                                const rowEntry = effectiveVerificationMap[sub.id];
+                                return (
+                                  <button
+                                    type="button"
+                                    disabled={verifyingId === sub.id}
+                                    onClick={() => handleVerifySignature(sub)}
+                                    title={
+                                      rowEntry?.reason ||
+                                      rowEntry?.contentTruthNote ||
+                                      'تحقق تشفيري من سلامة التوقيع ومصدر التحليل دون حفظه في Firestore'
+                                    }
+                                    className={`inline-flex items-center gap-1 px-2 py-1.5 border rounded-lg text-[11px] font-bold transition-colors cursor-pointer ${getVerificationBadgeClass(rowStatus)}`}
+                                  >
+                                    {verifyingId === sub.id ? (
+                                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                    ) : rowStatus === 'verified' ? (
+                                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                                    ) : (
+                                      <ShieldCheck className="w-3.5 h-3.5" />
+                                    )}
+                                    <span>{getVerificationStatusLabelAr(rowStatus)}</span>
+                                  </button>
+                                );
+                              })()}
                               {onSelectStudent && (
                                 <button
                                   type="button"
@@ -1116,10 +1283,13 @@ export default function AnalyticalReport({
           <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="space-y-1">
               <div className="text-xs font-black text-slate-900">
-                الخلاصة التربوية الموجهة للفوج ({analytics.dominantStyle.name})
+                الخلاصة التربوية الموجهة للفوج (
+                {analytics.dominantStyle ? analytics.dominantStyle.name : UNAVAILABLE_METRIC_LABEL_AR})
               </div>
               <p className="text-xs text-slate-600 leading-relaxed">
-                {THINKING_STYLE_META[analytics.dominantStyle.style]?.interventionHint}
+                {analytics.dominantStyle
+                  ? THINKING_STYLE_META[analytics.dominantStyle.style]?.interventionHint
+                  : 'تُعرض الخلاصة الجماعية الموثوقة بعد التحقق التشفيري من مشاركة واحدة على الأقل.'}
               </p>
             </div>
             {onPrintReport && (

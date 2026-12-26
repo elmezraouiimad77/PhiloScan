@@ -14,6 +14,15 @@ import {
   getViolationTypeLabelAr,
 } from '../lib/answerIntegrity';
 
+import {
+  UNAVAILABLE_METRIC_LABEL_AR,
+  formatVerifiedMetric,
+  getVerificationStatusLabelAr,
+  resolveSubmissionVerificationStatus,
+  selectSubmissionsForAggregation,
+  type SubmissionVerificationMap,
+} from '../lib/verifiedAnalytics';
+
 interface PrintReportPortalProps {
   mode: 'student' | 'cohort' | null;
   student: StudentSubmission | null;
@@ -22,6 +31,8 @@ interface PrintReportPortalProps {
   selectedSessionId: string;
   teacherSession: TeacherSession | null;
   violationEvents?: ViolationEventRecord[];
+  verificationMap?: SubmissionVerificationMap;
+  isSimulationData?: boolean;
 }
 
 export const PrintReportPortal: React.FC<PrintReportPortalProps> = ({
@@ -32,6 +43,8 @@ export const PrintReportPortal: React.FC<PrintReportPortalProps> = ({
   selectedSessionId,
   teacherSession,
   violationEvents = [],
+  verificationMap,
+  isSimulationData = false,
 }) => {
   if (!mode || typeof document === 'undefined') return null;
 
@@ -317,60 +330,66 @@ export const PrintReportPortal: React.FC<PrintReportPortalProps> = ({
       {mode === 'cohort' && (
         <div className="space-y-6">
           {(() => {
-            const n = submissions.length;
-            const avg = (getter: (s: StudentSubmission) => number) =>
-              n > 0 ? Math.round(submissions.reduce((acc, s) => acc + getter(s), 0) / n) : 0;
+            const { eligible: verifiedSubs, partition } = selectSubmissionsForAggregation(
+              submissions,
+              { verificationMap, isSimulationData }
+            );
+            const n = verifiedSubs.length;
+            const receivedCount = partition.counts.received;
+            const avg = (getter: (s: StudentSubmission) => number): number | null =>
+              n > 0 ? Math.round(verifiedSubs.reduce((acc, s) => acc + getter(s), 0) / n) : null;
 
             const styleCounts = {
-              critical: submissions.filter((s) => (s.overriddenClassification || s.analysis?.classification) === 'تفكير نقدي').length,
-              curiosity: submissions.filter((s) => (s.overriddenClassification || s.analysis?.classification) === 'فضول معرفي').length,
-              fear: submissions.filter((s) => {
+              critical: verifiedSubs.filter((s) => (s.overriddenClassification || s.analysis?.classification) === 'تفكير نقدي').length,
+              curiosity: verifiedSubs.filter((s) => (s.overriddenClassification || s.analysis?.classification) === 'فضول معرفي').length,
+              fear: verifiedSubs.filter((s) => {
                 const c = s.overriddenClassification || s.analysis?.classification;
                 return c === 'خوف معرفي' || (c as string) === 'تخوف';
               }).length,
-              shallow: submissions.filter((s) => (s.overriddenClassification || s.analysis?.classification) === 'تفكير سطحي').length,
+              shallow: verifiedSubs.filter((s) => (s.overriddenClassification || s.analysis?.classification) === 'تفكير سطحي').length,
             };
 
             return (
               <>
                 <div className="grid grid-cols-5 gap-3 tabular-nums">
                   <div className="border border-slate-300 rounded-xl p-3 bg-slate-50">
-                    <span className="text-[11px] text-slate-500 block">عدد المشاركين</span>
-                    <strong className="text-lg font-black font-mono">{n}</strong>
+                    <span className="text-[11px] text-slate-500 block">مُتحقَّق / مستلم</span>
+                    <strong className="text-lg font-black font-mono">{n} / {receivedCount}</strong>
                   </div>
                   <div className="border border-slate-300 rounded-xl p-3">
                     <span className="text-[11px] text-slate-500 block">متوسط النقدي</span>
-                    <strong className="text-lg font-black font-mono">{avg((s) => s.analysis?.metrics?.criticalThinking || 0)}%</strong>
+                    <strong className="text-lg font-black font-mono">{formatVerifiedMetric(avg((s) => s.analysis?.metrics?.criticalThinking || 0), n)}</strong>
                   </div>
                   <div className="border border-slate-300 rounded-xl p-3">
                     <span className="text-[11px] text-slate-500 block">متوسط الفضول</span>
-                    <strong className="text-lg font-black font-mono">{avg((s) => s.analysis?.metrics?.cognitiveCuriosity || 0)}%</strong>
+                    <strong className="text-lg font-black font-mono">{formatVerifiedMetric(avg((s) => s.analysis?.metrics?.cognitiveCuriosity || 0), n)}</strong>
                   </div>
                   <div className="border border-slate-300 rounded-xl p-3">
                     <span className="text-[11px] text-slate-500 block">متوسط التخوف</span>
-                    <strong className="text-lg font-black font-mono">{avg((s) => s.analysis?.metrics?.cognitiveFear || 0)}%</strong>
+                    <strong className="text-lg font-black font-mono">{formatVerifiedMetric(avg((s) => s.analysis?.metrics?.cognitiveFear || 0), n)}</strong>
                   </div>
                   <div className="border border-slate-300 rounded-xl p-3">
                     <span className="text-[11px] text-slate-500 block">متوسط المصداقية</span>
                     <strong className="text-lg font-black font-mono">
-                      {avg((s) => s.analysis?.credibilityAssessment?.overallScore ?? s.reliabilityIndex ?? 100)}%
+                      {formatVerifiedMetric(avg((s) => s.analysis?.credibilityAssessment?.overallScore ?? s.reliabilityIndex ?? 100), n)}
                     </strong>
                   </div>
                 </div>
 
                 <div className="grid grid-cols-4 gap-3 text-xs tabular-nums">
-                  <div className="border border-slate-200 rounded-lg p-3">تفكير نقدي: <strong>{styleCounts.critical}</strong></div>
-                  <div className="border border-slate-200 rounded-lg p-3">فضول معرفي: <strong>{styleCounts.curiosity}</strong></div>
-                  <div className="border border-slate-200 rounded-lg p-3">تخوف: <strong>{styleCounts.fear}</strong></div>
-                  <div className="border border-slate-200 rounded-lg p-3">تفكير سطحي: <strong>{styleCounts.shallow}</strong></div>
+                  <div className="border border-slate-200 rounded-lg p-3">تفكير نقدي: <strong>{n > 0 ? styleCounts.critical : UNAVAILABLE_METRIC_LABEL_AR}</strong></div>
+                  <div className="border border-slate-200 rounded-lg p-3">فضول معرفي: <strong>{n > 0 ? styleCounts.curiosity : UNAVAILABLE_METRIC_LABEL_AR}</strong></div>
+                  <div className="border border-slate-200 rounded-lg p-3">تخوف: <strong>{n > 0 ? styleCounts.fear : UNAVAILABLE_METRIC_LABEL_AR}</strong></div>
+                  <div className="border border-slate-200 rounded-lg p-3">تفكير سطحي: <strong>{n > 0 ? styleCounts.shallow : UNAVAILABLE_METRIC_LABEL_AR}</strong></div>
                 </div>
 
                 <div>
-                  <h2 className="text-sm font-black text-slate-900 mb-2">لائحة النتائج الفردية التفصيلية</h2>
+                  <h2 className="text-sm font-black text-slate-900 mb-2">لائحة النتائج الفردية التفصيلية ({receivedCount} مستلمة · {n} مُتحقَّق منها)</h2>
                   <table className="w-full border-collapse border border-slate-300 text-xs">
                     <thead>
                       <tr className="bg-slate-100">
                         <th className="border border-slate-300 p-2 text-right">التلميذ(ة)</th>
+                        <th className="border border-slate-300 p-2 text-center">حالة التحقق</th>
                         <th className="border border-slate-300 p-2 text-right">النمط</th>
                         <th className="border border-slate-300 p-2 text-center">النقدي</th>
                         <th className="border border-slate-300 p-2 text-center">الفضول</th>
@@ -383,6 +402,11 @@ export const PrintReportPortal: React.FC<PrintReportPortalProps> = ({
                       {submissions.map((sub) => (
                         <tr key={sub.id}>
                           <td className="border border-slate-300 p-2 font-bold">{sub.studentName}</td>
+                          <td className="border border-slate-300 p-2 text-center">
+                            {isSimulationData
+                              ? 'محاكاة'
+                              : getVerificationStatusLabelAr(resolveSubmissionVerificationStatus(sub, verificationMap))}
+                          </td>
                           <td className="border border-slate-300 p-2">
                             {sub.overriddenClassification || sub.analysis?.classification}
                           </td>
@@ -410,7 +434,7 @@ export const PrintReportPortal: React.FC<PrintReportPortalProps> = ({
                 {/* Cross-class comparison summary when multiple classes/sessions are included */}
                 {(() => {
                   const classMap = new Map<string, { title: string; subs: StudentSubmission[] }>();
-                  submissions.forEach((s) => {
+                  verifiedSubs.forEach((s) => {
                     const sid = String(s.sessionId || s.session_id || 'DEFAULT').toUpperCase();
                     if (!classMap.has(sid)) {
                       const matchedSess = sessions.find((xs) => xs.sessionId.toUpperCase() === sid);

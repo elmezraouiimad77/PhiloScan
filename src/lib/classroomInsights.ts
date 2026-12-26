@@ -5,6 +5,11 @@
 
 import type { DiagnosticSession, StudentSubmission, ThinkingStyle } from '../types';
 import { OFFICIAL_PERCEPTIONS_FORM_ID } from './sessionBinding';
+import {
+  UNAVAILABLE_METRIC_LABEL_AR,
+  selectSubmissionsForAggregation,
+  type VerifiedAnalyticsOptions,
+} from './verifiedAnalytics';
 
 export interface RepresentationGroup {
   style: ThinkingStyle;
@@ -33,10 +38,14 @@ export interface ScrubbedProjectorSummary {
   sessionTitle: string;
   sessionMetaLabel: string;
   totalCount: number;
-  avgCritical: number;
-  avgCuriosity: number;
-  avgFear: number;
-  avgShallow: number;
+  receivedCount: number;
+  verifiedCount: number;
+  unverifiedCount: number;
+  hasVerifiedData: boolean;
+  avgCritical: number | null;
+  avgCuriosity: number | null;
+  avgFear: number | null;
+  avgShallow: number | null;
   dominantStyle: ThinkingStyle | null;
   groups: ScrubbedProjectorGroup[];
   topObstacles: Array<{ title: string; count: number; intervention: string }>;
@@ -50,11 +59,15 @@ export interface ClassComparisonMetricRow {
   classNumber: string;
   levelStream: string;
   count: number;
-  critical: number;
-  curiosity: number;
-  fear: number;
-  shallow: number;
-  credibility: number;
+  receivedCount: number;
+  verifiedCount: number;
+  unverifiedCount: number;
+  hasVerifiedData: boolean;
+  critical: number | null;
+  curiosity: number | null;
+  fear: number | null;
+  shallow: number | null;
+  credibility: number | null;
   contradictionsCount: number;
   topObstacle: string;
 }
@@ -65,11 +78,11 @@ export interface SameFormClassPairComparison {
   classA: ClassComparisonMetricRow;
   classB: ClassComparisonMetricRow;
   deltas: {
-    critical: number;
-    curiosity: number;
-    fear: number;
-    shallow: number;
-    credibility: number;
+    critical: number | null;
+    curiosity: number | null;
+    fear: number | null;
+    shallow: number | null;
+    credibility: number | null;
     count: number;
     contradictionsCount: number;
   };
@@ -143,8 +156,11 @@ function normalizeThinkingStyle(raw: unknown): ThinkingStyle {
   return 'تفكير سطحي';
 }
 
-export function buildRepresentationGroups(submissions: StudentSubmission[]): RepresentationGroup[] {
-  const safeSubs = Array.isArray(submissions) ? submissions : [];
+export function buildRepresentationGroups(
+  submissions: StudentSubmission[],
+  verificationOptions?: VerifiedAnalyticsOptions
+): RepresentationGroup[] {
+  const { eligible: safeSubs } = selectSubmissionsForAggregation(submissions, verificationOptions);
   const total = safeSubs.length;
 
   const buckets = new Map<ThinkingStyle, RepresentationGroup>();
@@ -218,16 +234,21 @@ function collectTopObstacles(
  */
 export function scrubProjectorSummary(
   submissions: StudentSubmission[],
-  activeSession?: DiagnosticSession | null
+  activeSession?: DiagnosticSession | null,
+  verificationOptions?: VerifiedAnalyticsOptions
 ): ScrubbedProjectorSummary {
-  const safeSubs = Array.isArray(submissions) ? submissions : [];
+  const { eligible: safeSubs, partition } = selectSubmissionsForAggregation(
+    submissions,
+    verificationOptions
+  );
   const totalCount = safeSubs.length;
-  const avg = (picker: (s: StudentSubmission) => number) =>
-    totalCount > 0 ? Math.round(safeSubs.reduce((sum, s) => sum + picker(s), 0) / totalCount) : 0;
+  const hasVerifiedData = totalCount > 0;
+  const avg = (picker: (s: StudentSubmission) => number): number | null =>
+    hasVerifiedData ? Math.round(safeSubs.reduce((sum, s) => sum + picker(s), 0) / totalCount) : null;
 
-  const fullGroups = buildRepresentationGroups(safeSubs);
+  const fullGroups = buildRepresentationGroups(safeSubs, { isSimulationData: true });
   const dominant =
-    totalCount > 0
+    hasVerifiedData
       ? [...fullGroups].sort((a, b) => b.count - a.count)[0]?.style || null
       : null;
 
@@ -237,6 +258,10 @@ export function scrubProjectorSummary(
       ? `${activeSession.level} · فوج ${activeSession.classNumber}`
       : 'جميع الجلسات النشطة',
     totalCount,
+    receivedCount: partition.counts.received,
+    verifiedCount: partition.counts.verified,
+    unverifiedCount: partition.counts.unverified,
+    hasVerifiedData,
     avgCritical: avg((s) => Number(s?.analysis?.metrics?.criticalThinking || 0)),
     avgCuriosity: avg((s) => Number(s?.analysis?.metrics?.cognitiveCuriosity || 0)),
     avgFear: avg((s) => Number(s?.analysis?.metrics?.cognitiveFear || 0)),
@@ -256,7 +281,8 @@ export function scrubProjectorSummary(
 
 export function buildClassComparisonRows(
   sessions: DiagnosticSession[],
-  submissions: StudentSubmission[]
+  submissions: StudentSubmission[],
+  verificationOptions?: VerifiedAnalyticsOptions
 ): ClassComparisonMetricRow[] {
   const groups = new Map<
     string,
@@ -268,8 +294,15 @@ export function buildClassComparisonRows(
       classNumber: string;
       levelStream: string;
       subs: StudentSubmission[];
+      receivedCount: number;
     }
   >();
+
+  const { eligible: verifiedSubmissions } = selectSubmissionsForAggregation(
+    submissions,
+    verificationOptions
+  );
+  const verifiedIdSet = new Set(verifiedSubmissions.map((s) => s.id));
 
   (Array.isArray(sessions) ? sessions : []).forEach((sess) => {
     const sid = String(sess.sessionId || '').toUpperCase().trim();
@@ -282,6 +315,7 @@ export function buildClassComparisonRows(
       classNumber: String(sess.classNumber || '1'),
       levelStream: `${sess.level || '—'} · ${sess.stream || '—'}`,
       subs: [],
+      receivedCount: 0,
     });
   });
 
@@ -296,17 +330,25 @@ export function buildClassComparisonRows(
         classNumber: String(sub.classNumber || sub.class || '—'),
         levelStream: `${sub.level || '—'} · ${sub.stream || '—'}`,
         subs: [],
+        receivedCount: 0,
       });
     }
-    groups.get(sid)!.subs.push(sub);
+    const bucket = groups.get(sid)!;
+    bucket.receivedCount += 1;
+    if (verificationOptions?.isSimulationData || (sub.id && verifiedIdSet.has(sub.id))) {
+      bucket.subs.push(sub);
+    }
   });
 
   return Array.from(groups.values()).map((g) => {
     const n = g.subs.length;
-    const avg = (fn: (s: StudentSubmission) => number) =>
-      n > 0 ? Math.round(g.subs.reduce((acc, s) => acc + fn(s), 0) / n) : 0;
+    const hasVerifiedData = n > 0;
+    const avg = (fn: (s: StudentSubmission) => number): number | null =>
+      hasVerifiedData ? Math.round(g.subs.reduce((acc, s) => acc + fn(s), 0) / n) : null;
 
-    const topObstacle = collectTopObstacles(g.subs, 1)[0]?.title || 'لا عوائق سائدة';
+    const topObstacle = hasVerifiedData
+      ? collectTopObstacles(g.subs, 1)[0]?.title || 'لا عوائق سائدة'
+      : UNAVAILABLE_METRIC_LABEL_AR;
     return {
       sessionId: g.sessionId,
       formId: g.formId,
@@ -315,6 +357,10 @@ export function buildClassComparisonRows(
       classNumber: g.classNumber,
       levelStream: g.levelStream,
       count: n,
+      receivedCount: g.receivedCount,
+      verifiedCount: n,
+      unverifiedCount: Math.max(0, g.receivedCount - n),
+      hasVerifiedData,
       critical: avg((s) => Number(s.analysis?.metrics?.criticalThinking || 0)),
       curiosity: avg((s) => Number(s.analysis?.metrics?.cognitiveCuriosity || 0)),
       fear: avg((s) => Number(s.analysis?.metrics?.cognitiveFear || 0)),
@@ -345,17 +391,20 @@ export function compareClassesOnSameForm(
   if (!classA || !classB) return null;
   if (classA.formId !== classB.formId) return null;
 
+  const delta = (a: number | null, b: number | null): number | null =>
+    a !== null && b !== null ? a - b : null;
+
   return {
     formId: classA.formId,
     formTitle: classA.formTitle,
     classA,
     classB,
     deltas: {
-      critical: classA.critical - classB.critical,
-      curiosity: classA.curiosity - classB.curiosity,
-      fear: classA.fear - classB.fear,
-      shallow: classA.shallow - classB.shallow,
-      credibility: classA.credibility - classB.credibility,
+      critical: delta(classA.critical, classB.critical),
+      curiosity: delta(classA.curiosity, classB.curiosity),
+      fear: delta(classA.fear, classB.fear),
+      shallow: delta(classA.shallow, classB.shallow),
+      credibility: delta(classA.credibility, classB.credibility),
       count: classA.count - classB.count,
       contradictionsCount: classA.contradictionsCount - classB.contradictionsCount,
     },
@@ -369,9 +418,11 @@ export function compareClassesOnSameForm(
 export function buildDepartmentSummaryTextAr(
   session: DiagnosticSession | null,
   submissions: StudentSubmission[],
-  teacherName?: string
+  teacherName?: string,
+  verificationOptions?: VerifiedAnalyticsOptions
 ): string {
-  const scrubbed = scrubProjectorSummary(submissions, session);
+  const scrubbed = scrubProjectorSummary(submissions, session, verificationOptions);
+  const fmt = (v: number | null) => (v === null ? UNAVAILABLE_METRIC_LABEL_AR : `${v}%`);
   const dateStr = new Date().toLocaleDateString('ar-MA', {
     year: 'numeric',
     month: 'long',
@@ -384,17 +435,21 @@ export function buildDepartmentSummaryTextAr(
     `الأستاذ(ة): ${teacherName || '—'}`,
     `الجلسة: ${scrubbed.sessionTitle}${session?.sessionId ? ` (${session.sessionId})` : ''}`,
     `المستوى والفوج: ${scrubbed.sessionMetaLabel}`,
-    `عدد الاستجابات المحللة: ${scrubbed.totalCount}`,
+    `المشاركات المستلمة: ${scrubbed.receivedCount}`,
+    `المشاركات المُتحقَّق منها (الداخلة في المؤشرات): ${scrubbed.verifiedCount}`,
+    `المشاركات غير المُتحقَّق منها (المستبعدة من المتوسطات): ${scrubbed.unverifiedCount}`,
     ``,
-    `1. المؤشرات الجماعية:`,
-    `- التفكير النقدي: ${scrubbed.avgCritical}%`,
-    `- الفضول المعرفي: ${scrubbed.avgCuriosity}%`,
-    `- التفكير السطحي: ${scrubbed.avgShallow}%`,
-    `- الخوف المعرفي: ${scrubbed.avgFear}%`,
-    `- النمط المهيمن: ${scrubbed.dominantStyle || 'غير محدد بعد'}`,
+    `1. المؤشرات الجماعية (على أساس المشاركات المُتحقَّق منها فقط):`,
+    `- التفكير النقدي: ${fmt(scrubbed.avgCritical)}`,
+    `- الفضول المعرفي: ${fmt(scrubbed.avgCuriosity)}`,
+    `- التفكير السطحي: ${fmt(scrubbed.avgShallow)}`,
+    `- الخوف المعرفي: ${fmt(scrubbed.avgFear)}`,
+    `- النمط المهيمن: ${scrubbed.dominantStyle || UNAVAILABLE_METRIC_LABEL_AR}`,
     ``,
     `2. توزيع مجموعات التمثلات الفلسفية:`,
-    ...scrubbed.groups.map((g) => `- ${g.label} (${g.style}): ${g.count} تلميذ (${g.percentage}%)`),
+    ...(scrubbed.hasVerifiedData
+      ? scrubbed.groups.map((g) => `- ${g.label} (${g.style}): ${g.count} تلميذ (${g.percentage}%)`)
+      : [`- ${UNAVAILABLE_METRIC_LABEL_AR} (لا توجد مشاركات مُتحقَّق منها بعد)`]),
   ];
 
   if (scrubbed.topObstacles.length > 0) {
@@ -405,7 +460,7 @@ export function buildDepartmentSummaryTextAr(
   }
 
   const dominantGroup = scrubbed.groups.find((g) => g.style === scrubbed.dominantStyle);
-  if (dominantGroup) {
+  if (dominantGroup && scrubbed.hasVerifiedData) {
     lines.push(``, `4. سؤال الانطلاق المقترح للحصة القادمة:`, `- ${dominantGroup.openingPrompt}`);
   }
 

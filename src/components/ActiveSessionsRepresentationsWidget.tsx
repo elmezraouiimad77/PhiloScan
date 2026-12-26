@@ -26,6 +26,9 @@ import {
   type SessionComparisonPoint,
 } from '../lib/representationStats';
 import { formatLastUpdatedTimeAr, type LiveConnectionView } from '../lib/sessionBinding';
+import {
+  type SubmissionVerificationMap,
+} from '../lib/verifiedAnalytics';
 
 export interface ActiveSessionsRepresentationsWidgetProps {
   sessions: DiagnosticSession[];
@@ -38,6 +41,8 @@ export interface ActiveSessionsRepresentationsWidgetProps {
   lastUpdatedAt?: string | null;
   isSyncing?: boolean;
   onManualSync?: () => void;
+  verificationMap?: SubmissionVerificationMap;
+  isSimulationData?: boolean;
 }
 
 export default function ActiveSessionsRepresentationsWidget({
@@ -51,14 +56,20 @@ export default function ActiveSessionsRepresentationsWidget({
   lastUpdatedAt,
   isSyncing = false,
   onManualSync,
+  verificationMap,
+  isSimulationData = false,
 }: ActiveSessionsRepresentationsWidgetProps) {
   const formattedUpdatedTime = formatLastUpdatedTimeAr(lastUpdatedAt);
   const [scope, setScope] = useState<RepresentationScopeMode>('active');
   const [focusedStyle, setFocusedStyle] = useState<ThinkingStyle | null>(null);
 
   const stats = useMemo(
-    () => aggregateSessionRepresentations(sessions, submissions, scope, 8),
-    [sessions, submissions, scope]
+    () =>
+      aggregateSessionRepresentations(sessions, submissions, scope, 8, {
+        verificationMap,
+        isSimulationData,
+      }),
+    [sessions, submissions, scope, verificationMap, isSimulationData]
   );
 
   const toggleFocusedStyle = (style: ThinkingStyle) => {
@@ -93,9 +104,15 @@ export default function ActiveSessionsRepresentationsWidget({
             <span aria-hidden="true">·</span>
             <span>
               <span className="font-mono tabular-nums font-bold text-slate-700">
-                {stats.totalSubmissionsCount}
+                {stats.verifiedSubmissionsCount}
               </span>{' '}
-              استجابة محللة
+              مُتحقَّق منها
+              {!isSimulationData && (
+                <span className="text-slate-400">
+                  {' '}
+                  (من أصل {stats.receivedSubmissionsCount} مستلمة)
+                </span>
+              )}
             </span>
             {stats.dominantStyle && (
               <>
@@ -228,14 +245,18 @@ export default function ActiveSessionsRepresentationsWidget({
             </div>
             <div className="space-y-1 max-w-md mx-auto">
               <p className="text-sm font-extrabold text-slate-800">
-                {scope === 'active'
+                {stats.receivedSubmissionsCount > 0 && !isSimulationData
+                  ? `تم استلام ${stats.receivedSubmissionsCount} مشاركة — غير متاح للتحليل الموثوق بعد`
+                  : scope === 'active'
                   ? 'لا توجد استجابات محللة في الجلسات النشطة حالياً'
                   : 'لم تُسجَّل أي استجابات تشخيصية بعد'}
               </p>
               <p className="text-xs text-slate-500 leading-relaxed">
-                {scope === 'active' && stats.allScopeTotalSubmissionsCount > 0
-                  ? `تتوفر ${stats.allScopeTotalSubmissionsCount} استجابة ضمن الجلسات المغلقة أو المجمدة؛ يمكنك التبديل لعرضها الآن.`
-                  : 'بمجرد استقبال أول مشاركة تلميذ في جلسة تشخيصية، سيظهر هنا التوزيع التفاعلي للتصنيفات الفلسفية.'}
+                {stats.receivedSubmissionsCount > 0 && !isSimulationData
+                  ? 'المشاركات المستلمة تبقى محفوظة للأستاذ، لكنها لا تدخل في التوزيع والنسب إلا بعد التحقق التشفيري من توقيع الخادم.'
+                  : scope === 'active' && stats.allScopeTotalSubmissionsCount > 0
+                  ? `تتوفر ${stats.allScopeTotalSubmissionsCount} استجابة مُتحقَّق منها ضمن الجلسات المغلقة أو المجمدة؛ يمكنك التبديل لعرضها الآن.`
+                  : 'بمجرد استقبال أول مشاركة تلميذ مُتحقَّق منها في جلسة تشخيصية، سيظهر هنا التوزيع التفاعلي للتصنيفات الفلسفية.'}
               </p>
             </div>
             <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">

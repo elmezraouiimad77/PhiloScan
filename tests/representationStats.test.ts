@@ -97,12 +97,20 @@ test('aggregateSessionRepresentations filters active sessions by default, respec
     makeSub('s7', 'PS-CLOSED', 'تفكير سطحي'),
   ];
 
-  const activeStats = aggregateSessionRepresentations(sessions, submissions, 'active', 8);
+  const verifiedMap = Object.fromEntries(
+    submissions.map((s) => [s.id, { valid: true, signatureIntegrity: 'valid' as const }])
+  );
+  const activeStats = aggregateSessionRepresentations(sessions, submissions, 'active', 8, {
+    verificationMap: verifiedMap,
+  });
   assert.equal(activeStats.scope, 'active');
   assert.equal(activeStats.activeSessionsCount, 2);
   assert.equal(activeStats.closedSessionsCount, 2);
   assert.equal(activeStats.includedSessionsCount, 2);
   assert.equal(activeStats.totalSubmissionsCount, 4);
+  assert.equal(activeStats.receivedSubmissionsCount, 4);
+  assert.equal(activeStats.verifiedSubmissionsCount, 4);
+  assert.equal(activeStats.unverifiedSubmissionsCount, 0);
   assert.equal(activeStats.allScopeTotalSubmissionsCount, 7);
   assert.equal(activeStats.dominantStyle, 'تفكير نقدي');
   assert.equal(activeStats.dominantPercentage, 50);
@@ -121,7 +129,9 @@ test('aggregateSessionRepresentations filters active sessions by default, respec
   assert.equal(activeStats.sessionBreakdown.length, 2);
 
   // Toggle to 'all' includes frozen & closed sessions cleanly
-  const allStats = aggregateSessionRepresentations(sessions, submissions, 'all', 8);
+  const allStats = aggregateSessionRepresentations(sessions, submissions, 'all', 8, {
+    verificationMap: verifiedMap,
+  });
   assert.equal(allStats.scope, 'all');
   assert.equal(allStats.includedSessionsCount, 4);
   assert.equal(allStats.totalSubmissionsCount, 7);
@@ -141,14 +151,21 @@ test('aggregateSessionRepresentations reports empty active state while preservin
     makeSub('a2', 'PS-OLD-2', 'تفكير نقدي'),
     makeSub('a3', 'PS-OLD-3', 'تفكير سطحي'),
   ];
+  const verifiedMap = Object.fromEntries(
+    submissions.map((s) => [s.id, { valid: true, signatureIntegrity: 'valid' as const }])
+  );
 
-  const activeEmpty = aggregateSessionRepresentations(sessions, submissions, 'active', 2);
+  const activeEmpty = aggregateSessionRepresentations(sessions, submissions, 'active', 2, {
+    verificationMap: verifiedMap,
+  });
   assert.equal(activeEmpty.totalSubmissionsCount, 0);
   assert.equal(activeEmpty.allScopeTotalSubmissionsCount, 3);
   assert.equal(activeEmpty.dominantStyle, null);
   assert.equal(activeEmpty.nonZeroSlices.length, 0);
 
-  const cappedAll = aggregateSessionRepresentations(sessions, submissions, 'all', 2);
+  const cappedAll = aggregateSessionRepresentations(sessions, submissions, 'all', 2, {
+    verificationMap: verifiedMap,
+  });
   assert.equal(cappedAll.sessionBreakdown.length, 2);
   assert.equal(cappedAll.hiddenSessionsCount, 2);
 });

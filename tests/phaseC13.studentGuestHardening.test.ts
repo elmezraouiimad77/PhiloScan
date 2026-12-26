@@ -338,8 +338,8 @@ test('C1.3 [13] TeacherDashboard and AnalyticalReport require explicit verify-an
   assert.match(teacherDash, /verify-analysis/);
   assert.match(teacherDash, /studentVerificationMap\[selectedStudent\.id\]\.valid/);
   assert.match(analyticalReport, /verify-analysis/);
-  assert.match(analyticalReport, /verificationMap\[sub\.id\]\?\.valid/);
-  assert.match(analyticalReport, /'فحص التوقيع'/);
+  assert.match(analyticalReport, /resolveSubmissionVerificationStatus\(sub,\s*effectiveVerificationMap\)/);
+  assert.match(analyticalReport, /getVerificationStatusLabelAr\(rowStatus\)/);
 });
 
 // Phase C1.3.1: Explicit identity-binding & forged authoritative field checks

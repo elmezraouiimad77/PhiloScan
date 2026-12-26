@@ -4,17 +4,25 @@
  */
 
 import { StudentSubmission } from '../types';
+import {
+  UNAVAILABLE_METRIC_LABEL_AR,
+  getVerificationStatusLabelAr,
+  resolveSubmissionVerificationStatus,
+  type SubmissionVerificationMap,
+} from './verifiedAnalytics';
 
 export interface ClassComparisonCsvRow {
   sessionId: string;
   title: string;
   levelStream: string;
   count: number;
-  critical: number;
-  curiosity: number;
-  fear: number;
-  shallow: number;
-  credibility: number;
+  receivedCount?: number;
+  verifiedCount?: number;
+  critical: number | null;
+  curiosity: number | null;
+  fear: number | null;
+  shallow: number | null;
+  credibility: number | null;
   contradictionsCount: number;
   topObstacle: string;
 }
@@ -59,18 +67,21 @@ export function downloadCsvFile(filename: string, headers: string[], rows: unkno
 }
 
 /**
- * Exports filtered/sorted student submissions to an Excel-compatible Arabic CSV file.
+ * Pure row builder for submission CSV exports (used by both browser downloads and unit tests).
+ * Keeps every received submission visible with its explicit fail-closed server verification status.
  */
-export function exportSubmissionsToCsv(
+export function buildSubmissionsCsvData(
   submissions: StudentSubmission[],
-  filename = `philoscan_results_${new Date().toISOString().slice(0, 10)}.csv`
-): void {
+  verificationMap?: SubmissionVerificationMap
+): { headers: string[]; rows: unknown[][] } {
   const headers = [
     'اسم التلميذ',
     'الجلسة',
     'المستوى',
     'الشعبة',
     'القسم',
+    'حالة التحقق من التوقيع',
+    'محتسب في المؤشرات الموثوقة',
     'التصنيف المعتمد',
     'التفكير النقدي (%)',
     'الفضول المعرفي (%)',
@@ -84,6 +95,8 @@ export function exportSubmissionsToCsv(
   ];
 
   const rows = submissions.map((sub) => {
+    const verificationStatus = resolveSubmissionVerificationStatus(sub, verificationMap);
+    const isVerified = verificationStatus === 'verified';
     const m = sub.analysis?.metrics;
     const credibility = Math.round(
       sub.analysis?.credibilityAssessment?.overallScore ?? sub.reliabilityIndex ?? 100
@@ -95,6 +108,8 @@ export function exportSubmissionsToCsv(
       sub.level || '—',
       sub.stream || '—',
       sub.classNumber || sub.class || '—',
+      getVerificationStatusLabelAr(verificationStatus),
+      isVerified ? 'نعم' : 'لا',
       sub.overriddenClassification || sub.analysis?.classification || '—',
       Math.round(m?.criticalThinking ?? 0),
       Math.round(m?.cognitiveCuriosity ?? 0),
@@ -108,21 +123,33 @@ export function exportSubmissionsToCsv(
     ];
   });
 
+  return { headers, rows };
+}
+
+/**
+ * Exports filtered/sorted student submissions to an Excel-compatible Arabic CSV file.
+ */
+export function exportSubmissionsToCsv(
+  submissions: StudentSubmission[],
+  filename = `philoscan_results_${new Date().toISOString().slice(0, 10)}.csv`,
+  verificationMap?: SubmissionVerificationMap
+): void {
+  const { headers, rows } = buildSubmissionsCsvData(submissions, verificationMap);
   downloadCsvFile(filename, headers, rows);
 }
 
 /**
- * Exports cross-class comparison rows to an Excel-compatible Arabic CSV file.
+ * Pure row builder for cross-class comparison CSV exports.
  */
-export function exportClassComparisonToCsv(
-  rows: ClassComparisonCsvRow[],
-  filename = `philoscan_classes_comparison_${new Date().toISOString().slice(0, 10)}.csv`
-): void {
+export function buildClassComparisonCsvData(
+  rows: ClassComparisonCsvRow[]
+): { headers: string[]; rows: unknown[][] } {
   const headers = [
     'رمز الجلسة',
     'عنوان الجلسة / الفصل',
     'المستوى والشعبة',
-    'عدد المشاركين',
+    'المشاركات المستلمة',
+    'المشاركات المُتحقَّق منها',
     'متوسط التفكير النقدي (%)',
     'متوسط الفضول المعرفي (%)',
     'متوسط الخوف المعرفي (%)',
@@ -132,19 +159,33 @@ export function exportClassComparisonToCsv(
     'العائق المعرفي الأبرز',
   ];
 
+  const fmt = (val: number | null) => (val === null ? UNAVAILABLE_METRIC_LABEL_AR : val);
+
   const dataRows = rows.map((row) => [
     row.sessionId,
     row.title,
     row.levelStream,
-    row.count,
-    row.critical,
-    row.curiosity,
-    row.fear,
-    row.shallow,
-    row.credibility,
+    row.receivedCount ?? row.count,
+    row.verifiedCount ?? row.count,
+    fmt(row.critical),
+    fmt(row.curiosity),
+    fmt(row.fear),
+    fmt(row.shallow),
+    fmt(row.credibility),
     row.contradictionsCount,
     row.topObstacle,
   ]);
 
+  return { headers, rows: dataRows };
+}
+
+/**
+ * Exports cross-class comparison rows to an Excel-compatible Arabic CSV file.
+ */
+export function exportClassComparisonToCsv(
+  rows: ClassComparisonCsvRow[],
+  filename = `philoscan_classes_comparison_${new Date().toISOString().slice(0, 10)}.csv`
+): void {
+  const { headers, rows: dataRows } = buildClassComparisonCsvData(rows);
   downloadCsvFile(filename, headers, dataRows);
 }
