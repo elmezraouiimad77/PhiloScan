@@ -7,10 +7,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import {
-  initializeTestEnvironment,
-  type RulesTestEnvironment,
-} from '@firebase/rules-unit-testing';
+import { type RulesTestEnvironment } from '@firebase/rules-unit-testing';
 import { doc, getDoc, setDoc } from 'firebase/firestore';
 import {
   createSessionInFirestore,
@@ -34,8 +31,11 @@ import {
 } from '../src/lib/localStore';
 import { loadPublicSessionFromFirestore } from '../src/components/StudentForm';
 import type { DiagnosticSession, FormDocument } from '../src/types';
+import {
+  DEMO_PROJECT_ID,
+  createIsolatedEmulatorEnv,
+} from './helpers/emulatorIsolation';
 
-const PROJECT_ID = 'project-ae3ca3a5-d34f-42a5-a4a';
 const RULES_PATH = path.resolve(process.cwd(), 'DRAFT_firestore.rules');
 
 let testEnv: RulesTestEnvironment;
@@ -55,29 +55,13 @@ function installInMemoryLocalStorage() {
   return store;
 }
 
-function parseEmulatorHost(): { host?: string; port?: number } {
-  const raw = (process.env.FIRESTORE_EMULATOR_HOST || '').trim();
-  if (!raw) return {};
-  const [host, portStr] = raw.split(':');
-  const port = Number(portStr);
-  return host && Number.isFinite(port) ? { host, port } : {};
-}
-
 test.before(async () => {
   installInMemoryLocalStorage();
-  if (!process.env.FIRESTORE_EMULATOR_HOST) {
-    throw new Error(
-      'FIRESTORE_EMULATOR_HOST is not set. Run via `firebase emulators:exec --only firestore "npx tsx --test tests/phase2b1.firestoreSync.test.ts"`.'
-    );
-  }
-  const { host, port } = parseEmulatorHost();
-  testEnv = await initializeTestEnvironment({
-    projectId: PROJECT_ID,
-    firestore: {
-      rules: fs.readFileSync(RULES_PATH, 'utf8'),
-      ...(host && port ? { host, port } : {}),
-    },
+  const isolated = await createIsolatedEmulatorEnv({
+    projectId: DEMO_PROJECT_ID,
+    rulesPath: RULES_PATH,
   });
+  testEnv = isolated.testEnv;
 });
 
 test.after(async () => {

@@ -443,7 +443,9 @@ test('5. Static audit: zero clipboard readText/getData calls anywhere in src/com
 // Emulator-backed integration test when run inside `firebase emulators:exec`
 if (process.env.FIRESTORE_EMULATOR_HOST) {
   test('6. Emulator integration: flushPendingViolationEventsInFirestore syncs late events after session freeze idempotently', async () => {
-    const { initializeTestEnvironment } = await import('@firebase/rules-unit-testing');
+    const { DEMO_PROJECT_ID, createIsolatedEmulatorEnv } = await import(
+      './helpers/emulatorIsolation'
+    );
     const { doc, serverTimestamp, setDoc, updateDoc } = await import('firebase/firestore');
     const {
       fetchSessionViolationEventsFromFirestore,
@@ -452,14 +454,9 @@ if (process.env.FIRESTORE_EMULATOR_HOST) {
     } = await import('../src/lib/firestoreSync');
 
     const RULES_PATH = path.resolve(process.cwd(), 'DRAFT_firestore.rules');
-    const [host, portStr] = (process.env.FIRESTORE_EMULATOR_HOST || '').split(':');
-    const testEnv = await initializeTestEnvironment({
-      projectId: 'project-ae3ca3a5-d34f-42a5-a4a',
-      firestore: {
-        rules: fs.readFileSync(RULES_PATH, 'utf8'),
-        host,
-        port: Number(portStr),
-      },
+    const { testEnv } = await createIsolatedEmulatorEnv({
+      projectId: DEMO_PROJECT_ID,
+      rulesPath: RULES_PATH,
     });
 
     try {

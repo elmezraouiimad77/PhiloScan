@@ -10,7 +10,6 @@ import path from 'node:path';
 import {
   assertFails,
   assertSucceeds,
-  initializeTestEnvironment,
   type RulesTestEnvironment,
 } from '@firebase/rules-unit-testing';
 import {
@@ -26,34 +25,21 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
+import {
+  DEMO_PROJECT_ID,
+  createIsolatedEmulatorEnv,
+} from './helpers/emulatorIsolation';
 
-const PROJECT_ID = 'project-ae3ca3a5-d34f-42a5-a4a';
 const RULES_PATH = path.resolve(process.cwd(), 'DRAFT_firestore.rules');
 
 let testEnv: RulesTestEnvironment;
 
-function parseEmulatorHost(): { host?: string; port?: number } {
-  const raw = (process.env.FIRESTORE_EMULATOR_HOST || '').trim();
-  if (!raw) return {};
-  const [host, portStr] = raw.split(':');
-  const port = Number(portStr);
-  return host && Number.isFinite(port) ? { host, port } : {};
-}
-
 test.before(async () => {
-  if (!process.env.FIRESTORE_EMULATOR_HOST) {
-    throw new Error(
-      'FIRESTORE_EMULATOR_HOST is not set. Run via `firebase emulators:exec --only firestore "npx tsx --test tests/firestore.rules.test.ts"`.'
-    );
-  }
-  const { host, port } = parseEmulatorHost();
-  testEnv = await initializeTestEnvironment({
-    projectId: PROJECT_ID,
-    firestore: {
-      rules: fs.readFileSync(RULES_PATH, 'utf8'),
-      ...(host && port ? { host, port } : {}),
-    },
+  const isolated = await createIsolatedEmulatorEnv({
+    projectId: DEMO_PROJECT_ID,
+    rulesPath: RULES_PATH,
   });
+  testEnv = isolated.testEnv;
 });
 
 test.after(async () => {
@@ -2345,4 +2331,285 @@ test('17. /pedagogicalResources enforces admin-only management, published-only t
   await assertSucceeds(deleteDoc(doc(admCtx.firestore(), 'pedagogicalResources', 'RES_ARCH')));
   await assertSucceeds(deleteDoc(doc(admCtx.firestore(), 'pedagogicalResources', 'RES_PUB')));
 });
+
+test('18. C1.4.1 Blocks anonymous student from modifying teacher, admin, or platform data across all collections', async () => {
+  await seedTeacher('tch_1', 'prof1@example.ma', false, 'teacher');
+  const ownerRef = 'own_88888888888888888888888888888881';
+  await seedSessionBundle('SESS_ISO18', 'tch_1', ownerRef, true);
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await setDoc(doc(db, 'forms', 'FRM_ISO18'), {
+      formId: 'FRM_ISO18',
+      title: 'استمارة خاصة',
+      teacherId: 'tch_1',
+      status: 'published',
+      isTemplate: false,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    await setDoc(doc(db, 'config', 'landingPage'), { heroTitle: 'PhiloScan' });
+    await setDoc(doc(db, 'users', 'tch_1', 'notifications', 'N_ISO18'), {
+      id: 'N_ISO18',
+      teacherId: 'tch_1',
+      teacherEmail: 'prof1@example.ma',
+      title: 'تنبيه',
+      indicatorType: 'critical_thinking_difficulty',
+      indicatorLabel: 'صعوبة',
+      category: 'class_alert',
+      sessionId: 'SESS_ISO18',
+      sessionTitle: 'جلسة',
+      classNameLabel: '1',
+      gradeLevel: 'جذع مشترك',
+      summary: 'ملخص',
+      priority: 'عادي',
+      recommendation: 'توصية',
+      reportPath: '/report',
+      isRead: false,
+      createdAt: new Date().toISOString(),
+    });
+    await setDoc(doc(db, 'users', 'tch_1', 'notificationSettings', 'default'), {
+      teacherId: 'tch_1',
+      teacherEmail: 'prof1@example.ma',
+      consentAccepted: true,
+      disableAllExternal: false,
+      channels: { inApp: true, email: false, whatsapp: false },
+      emailConfig: { address: 'prof1@example.ma', verified: false },
+      whatsappConfig: {
+        countryCode: '+212',
+        phoneNumber: '',
+        e164Phone: '',
+        consentAccepted: false,
+        verified: false,
+      },
+      messageTypes: {
+        classAlerts: true,
+        studentAlerts: true,
+        aiRecommendations: true,
+        sessionSummaries: true,
+      },
+      updatedAt: new Date().toISOString(),
+    });
+  });
+
+  const stuCtx = testEnv.authenticatedContext('anon_iso_18', {
+    firebase: { sign_in_provider: 'anonymous' },
+  });
+  const sdb = stuCtx.firestore();
+
+  await assertFails(updateDoc(doc(sdb, 'teachers', 'tch_1'), { fullName: 'تعديل طالب', updatedAt: serverTimestamp() }));
+  await assertFails(updateDoc(doc(sdb, 'sessions', 'SESS_ISO18'), { isActive: false, updatedAt: serverTimestamp() }));
+  await assertFails(deleteDoc(doc(sdb, 'sessions', 'SESS_ISO18')));
+  await assertFails(updateDoc(doc(sdb, 'publicSessions', 'SESS_ISO18'), { isActive: false, updatedAt: serverTimestamp() }));
+  await assertFails(deleteDoc(doc(sdb, 'publicSessions', 'SESS_ISO18')));
+  await assertFails(deleteDoc(doc(sdb, 'ownerLinks', ownerRef)));
+  await assertFails(updateDoc(doc(sdb, 'forms', 'FRM_ISO18'), { title: 'معدل', updatedAt: serverTimestamp() }));
+  await assertFails(deleteDoc(doc(sdb, 'forms', 'FRM_ISO18')));
+  await assertFails(setDoc(doc(sdb, 'config', 'landingPage'), { heroTitle: 'Hacked' }));
+  await assertFails(setDoc(doc(sdb, 'stats', 'public'), { totalSessions: 999 }));
+  await assertFails(
+    updateDoc(doc(sdb, 'users', 'tch_1', 'notifications', 'N_ISO18'), {
+      isRead: true,
+      readAt: new Date().toISOString(),
+    })
+  );
+  await assertFails(
+    updateDoc(doc(sdb, 'users', 'tch_1', 'notificationSettings', 'default'), {
+      disableAllExternal: true,
+      updatedAt: new Date().toISOString(),
+    })
+  );
+});
+
+test('19. C1.4.1 Enforces strict studentAuthUid, sessionId, seq bounds (1..50 int), and blocks tampering with trusted analysis/verification fields', async () => {
+  await seedTeacher('tch_1', 'prof1@example.ma', false, 'teacher');
+  const ownerRef = 'own_88888888888888888888888888888882';
+  await seedSessionBundle('SESS_ISO19', 'tch_1', ownerRef, true);
+
+  const stuCtx = testEnv.authenticatedContext('anon_iso_19', {
+    firebase: { sign_in_provider: 'anonymous' },
+  });
+  const tchCtx = testEnv.authenticatedContext('tch_1', {
+    email: 'prof1@example.ma',
+    email_verified: true,
+    firebase: { sign_in_provider: 'google.com' },
+  });
+  const sdb = stuCtx.firestore();
+
+  // violationEvents: seq=0, seq=-1, seq=51, seq=1.5, eventId/seq mismatch, sessionId mismatch, non-existent session
+  for (const [id, seq, sess] of [
+    ['anon_iso_19_0', 0, 'SESS_ISO19'],
+    ['anon_iso_19_-1', -1, 'SESS_ISO19'],
+    ['anon_iso_19_51', 51, 'SESS_ISO19'],
+    ['anon_iso_19_2', 1.5, 'SESS_ISO19'],
+    ['anon_iso_19_2', 1, 'SESS_ISO19'],
+    ['anon_iso_19_1', 1, 'SESS_OTHER'],
+  ] as const) {
+    await assertFails(
+      setDoc(doc(sdb, 'sessions', 'SESS_ISO19', 'violationEvents', id), {
+        seq,
+        studentAuthUid: 'anon_iso_19',
+        sessionId: sess,
+        type: 'tab_switch',
+        advisoryOnly: true,
+        occurredAt: serverTimestamp(),
+      })
+    );
+  }
+  await assertFails(
+    setDoc(doc(sdb, 'sessions', 'SESS_NO_EXIST', 'violationEvents', 'anon_iso_19_1'), {
+      seq: 1,
+      studentAuthUid: 'anon_iso_19',
+      sessionId: 'SESS_NO_EXIST',
+      type: 'tab_switch',
+      advisoryOnly: true,
+      occurredAt: serverTimestamp(),
+    })
+  );
+
+  // presence: sessionId mismatch & non-existent session
+  await assertFails(
+    setDoc(doc(sdb, 'sessions', 'SESS_ISO19', 'presence', 'anon_iso_19'), {
+      sessionId: 'SESS_OTHER',
+      studentAuthUid: 'anon_iso_19',
+      status: 'active',
+      lastHeartbeatAt: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    setDoc(doc(sdb, 'sessions', 'SESS_NO_EXIST', 'presence', 'anon_iso_19'), {
+      sessionId: 'SESS_NO_EXIST',
+      studentAuthUid: 'anon_iso_19',
+      status: 'active',
+      lastHeartbeatAt: serverTimestamp(),
+    })
+  );
+
+  // submissions: valid base create, then verify owner teacher cannot tamper with answers/studentAuthUid or inject verification fields
+  await assertFails(
+    setDoc(doc(sdb, 'submissions', 'SESS_NO_EXIST_anon_iso_19'), {
+      id: 'SESS_NO_EXIST_anon_iso_19',
+      studentName: 'سلمى',
+      studentAuthUid: 'anon_iso_19',
+      sessionId: 'SESS_NO_EXIST',
+      ownerRef,
+      answers: { q1: 'إجابة' },
+      analysis: { classification: 'تفكير نقدي' },
+      submittedAt: serverTimestamp(),
+    })
+  );
+  await assertSucceeds(
+    setDoc(doc(sdb, 'submissions', 'SESS_ISO19_anon_iso_19'), {
+      id: 'SESS_ISO19_anon_iso_19',
+      studentName: 'سلمى',
+      studentAuthUid: 'anon_iso_19',
+      sessionId: 'SESS_ISO19',
+      ownerRef,
+      answers: { q1: 'إجابة أصلية' },
+      analysis: { classification: 'فضول معرفي' },
+      submittedAt: serverTimestamp(),
+    })
+  );
+  const tdb = tchCtx.firestore();
+  await assertFails(
+    updateDoc(doc(tdb, 'submissions', 'SESS_ISO19_anon_iso_19'), {
+      answers: { q1: 'تم تغيير الإجابة' },
+      cloudSyncedAt: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    updateDoc(doc(tdb, 'submissions', 'SESS_ISO19_anon_iso_19'), {
+      studentAuthUid: 'other_uid',
+      cloudSyncedAt: serverTimestamp(),
+    })
+  );
+  for (const fieldPayload of [
+    { trustedAnalysis: { classification: 'forged' } },
+    { analysisStatus: 'verified' },
+    { signatureIntegrity: 'valid' },
+    { syncState: 'synced' },
+  ]) {
+    await assertFails(
+      updateDoc(doc(tdb, 'submissions', 'SESS_ISO19_anon_iso_19'), {
+        ...fieldPayload,
+        cloudSyncedAt: serverTimestamp(),
+      })
+    );
+  }
+});
+
+test('20. C1.4.1 Rejects orphan or mismatched publicSessions and ownerLinks creates outside atomic sessions writeBatch (getAfter)', async () => {
+  await seedTeacher('tch_1', 'prof1@example.ma', false, 'teacher');
+  const tchCtx = testEnv.authenticatedContext('tch_1', {
+    email: 'prof1@example.ma',
+    email_verified: true,
+    firebase: { sign_in_provider: 'google.com' },
+  });
+  const db = tchCtx.firestore();
+  const ownerRef = 'own_88888888888888888888888888888883';
+  const wrongOwnerRef = 'own_88888888888888888888888888888884';
+
+  // 1. Orphan publicSessions create without matching sessions doc -> rejected
+  await assertFails(
+    setDoc(doc(db, 'publicSessions', 'SESS_ORPH_PUB'), {
+      sessionId: 'SESS_ORPH_PUB',
+      ownerRef,
+      class: '1',
+      isActive: true,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // 2. Orphan ownerLinks create without matching sessions doc -> rejected
+  await assertFails(
+    setDoc(doc(db, 'ownerLinks', ownerRef), {
+      ownerRef,
+      teacherId: 'tch_1',
+      sessionId: 'SESS_ORPH_LINK',
+      createdAt: serverTimestamp(),
+    })
+  );
+
+  // 3. Batch where publicSessions.ownerRef != sessions.ownerRef -> rejected
+  const badPubBatch = writeBatch(db);
+  badPubBatch.set(doc(db, 'sessions', 'SESS_BAD_PUB'), {
+    sessionId: 'SESS_BAD_PUB',
+    ownerRef,
+    teacherId: 'tch_1',
+    class: '1',
+    isActive: true,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  badPubBatch.set(doc(db, 'publicSessions', 'SESS_BAD_PUB'), {
+    sessionId: 'SESS_BAD_PUB',
+    ownerRef: wrongOwnerRef,
+    class: '1',
+    isActive: true,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  await assertFails(badPubBatch.commit());
+
+  // 4. Batch where ownerLinks.ownerRef != sessions.ownerRef -> rejected
+  const badLinkBatch = writeBatch(db);
+  badLinkBatch.set(doc(db, 'sessions', 'SESS_BAD_LINK'), {
+    sessionId: 'SESS_BAD_LINK',
+    ownerRef,
+    teacherId: 'tch_1',
+    class: '1',
+    isActive: true,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  badLinkBatch.set(doc(db, 'ownerLinks', wrongOwnerRef), {
+    ownerRef: wrongOwnerRef,
+    teacherId: 'tch_1',
+    sessionId: 'SESS_BAD_LINK',
+    createdAt: serverTimestamp(),
+  });
+  await assertFails(badLinkBatch.commit());
+});
+
 
