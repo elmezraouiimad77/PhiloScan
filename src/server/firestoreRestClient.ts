@@ -37,12 +37,14 @@ export function getFirebaseRuntimeConfig(
   env: NodeJS.ProcessEnv = process.env
 ): { projectId: string; firestoreDatabaseId: string } {
   const emulatorHost = (env.FIRESTORE_EMULATOR_HOST || '').trim();
-  const bundled = readBundledFirebaseConfig();
+  const explicitProjectId = (env.FIREBASE_PROJECT_ID || '').trim();
+  const explicitDatabaseId = (env.FIRESTORE_DATABASE_ID || '').trim();
 
   if (emulatorHost) {
+    const bundled = readBundledFirebaseConfig();
     const prodProjectId = bundled?.projectId || HARDCODED_PROD_PROJECT_ID;
     const projectId =
-      (env.FIREBASE_PROJECT_ID || '').trim() ||
+      explicitProjectId ||
       (env.GCLOUD_PROJECT || '').trim() ||
       DEFAULT_EMULATOR_PROJECT_ID;
     if (projectId === prodProjectId || projectId === HARDCODED_PROD_PROJECT_ID) {
@@ -50,14 +52,25 @@ export function getFirebaseRuntimeConfig(
         `Refusing to route FIRESTORE_EMULATOR_HOST requests to production projectId "${projectId}". Set FIREBASE_PROJECT_ID=${DEFAULT_EMULATOR_PROJECT_ID}.`
       );
     }
-    const firestoreDatabaseId = (env.FIRESTORE_DATABASE_ID || '').trim() || '(default)';
+    const firestoreDatabaseId = explicitDatabaseId || '(default)';
     return { projectId, firestoreDatabaseId };
   }
 
   if (env === process.env && cachedProdConfig) return cachedProdConfig;
+  if (explicitProjectId && explicitDatabaseId) {
+    const resolved = {
+      projectId: explicitProjectId,
+      firestoreDatabaseId: explicitDatabaseId,
+    };
+    if (env === process.env) {
+      cachedProdConfig = resolved;
+    }
+    return resolved;
+  }
+  const bundled = readBundledFirebaseConfig();
   const fallback = {
-    projectId: (env.FIREBASE_PROJECT_ID || '').trim() || HARDCODED_PROD_PROJECT_ID,
-    firestoreDatabaseId: (env.FIRESTORE_DATABASE_ID || '').trim() || HARDCODED_PROD_DATABASE_ID,
+    projectId: explicitProjectId || HARDCODED_PROD_PROJECT_ID,
+    firestoreDatabaseId: explicitDatabaseId || HARDCODED_PROD_DATABASE_ID,
   };
   const resolved = {
     projectId: bundled?.projectId || fallback.projectId,

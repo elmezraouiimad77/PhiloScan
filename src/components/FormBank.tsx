@@ -4,6 +4,7 @@
  */
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { resolveApiUrl } from '../lib/apiClient';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   Activity,
@@ -1659,7 +1660,7 @@ export default function FormBank({ teacherSession, sessions: externalSessions, o
       const refineHeaders = await getTeacherRequestHeaders(undefined, {
         'Content-Type': 'application/json',
       });
-      const response = await fetch('/api/forms/refine-question', {
+      const response = await fetch(resolveApiUrl('/api/forms/refine-question'), {
         method: 'POST',
         headers: refineHeaders,
         body: JSON.stringify({
@@ -1753,7 +1754,7 @@ export default function FormBank({ teacherSession, sessions: externalSessions, o
       const genHeaders = await getTeacherRequestHeaders(undefined, {
         'Content-Type': 'application/json',
       });
-      const response = await fetch('/api/forms/generate-ai', {
+      const response = await fetch(resolveApiUrl('/api/forms/generate-ai'), {
         method: 'POST',
         headers: genHeaders,
         body: JSON.stringify({
@@ -2097,7 +2098,7 @@ export default function FormBank({ teacherSession, sessions: externalSessions, o
       if (res.ok) {
         if (mirrorHeaders['Authorization']) {
           try {
-            await fetch('/api/sessions', {
+            await fetch(resolveApiUrl('/api/sessions'), {
               method: 'POST',
               headers: mirrorHeaders,
               body: JSON.stringify({
@@ -2129,7 +2130,7 @@ export default function FormBank({ teacherSession, sessions: externalSessions, o
         let serverFallbackSession: any = null;
         if (mirrorHeaders['Authorization']) {
           try {
-            const serverResp = await fetch('/api/sessions', {
+            const serverResp = await fetch(resolveApiUrl('/api/sessions'), {
               method: 'POST',
               headers: mirrorHeaders,
               body: JSON.stringify({

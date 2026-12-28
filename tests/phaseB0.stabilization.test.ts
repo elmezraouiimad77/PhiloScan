@@ -72,7 +72,7 @@ function makeBaseSubmission(
 
 test('Phase B0: Rules files SHA-256 remain strictly untouched from baseline', () => {
   const expectedPublishedSha = '5a57bf22de2fd6c2c175a587f8a12c715b84e82d68c04bb9424275f0fa3b4298';
-  const expectedDraftSha = '078eff0dc7d4d43fa33b5ea9ee918bb5f218ff8b7d47895a69e39c991f5c70ba';
+  const expectedDraftSha = 'b5753336955abdc7bf699d79635df55b51a22126312e5dbd514039b639d0a383';
   const mainHash = crypto
     .createHash('sha256')
     .update(fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules')))
@@ -83,7 +83,7 @@ test('Phase B0: Rules files SHA-256 remain strictly untouched from baseline', ()
     .digest('hex');
 
   assert.equal(mainHash, expectedPublishedSha, 'firestore.rules MUST remain untouched');
-  assert.equal(draftHash, expectedDraftSha, 'DRAFT_firestore.rules MUST match approved C1.3.x baseline');
+  assert.equal(draftHash, expectedDraftSha, 'DRAFT_firestore.rules MUST match approved Phase A hardened baseline');
 });
 
 test('Phase B0: Unified sync state contract separates sync_failed from cloud_pending and guards synced', () => {

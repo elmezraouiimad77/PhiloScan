@@ -23,6 +23,12 @@ jobs:
           node-version: '22'
           cache: 'npm'
 
+      - name: Set up Java 21 (for Firestore Emulator)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
       - name: Install dependencies
         run: npm ci
 
@@ -32,14 +38,86 @@ jobs:
       - name: Lint Firestore security rules (draft & active)
         run: npx eslint DRAFT_firestore.rules firestore.rules
 
-      - name: Run cryptographic signing, PII guard & API route tests
-        run: npx tsx --test tests/canonicalSigning.test.ts tests/tokenAndPiiGuard.test.ts tests/apiRoutes.test.ts
+      - name: Run all deterministic unit, security, split-hosting, onSnapshot & Worker tests
+        run: |
+          npx tsx --test \
+            tests/aiLabHelpers.test.ts \
+            tests/answerIntegrity.test.ts \
+            tests/apiClientSplitHosting.test.ts \
+            tests/apiRoutes.test.ts \
+            tests/canonicalSigning.test.ts \
+            tests/classroomInsights.test.ts \
+            tests/confirmedSubmissionReceipt.test.ts \
+            tests/csvAndContact.test.ts \
+            tests/deploymentReadiness.test.ts \
+            tests/emulatorIsolation.test.ts \
+            tests/firestoreRealtimeSubscriptions.test.ts \
+            tests/localSecurityGuards.test.ts \
+            tests/phaseB02.authAndStats.test.ts \
+            tests/phaseB041.acceptance.test.ts \
+            tests/phaseB04.residualHardening.test.ts \
+            tests/phaseB0.stabilization.test.ts \
+            tests/phaseC11.clientOwnership.test.ts \
+            tests/phaseC132.verifiedAnalytics.test.ts \
+            tests/phaseC13.studentGuestHardening.test.ts \
+            tests/representationStats.test.ts \
+            tests/sessionBindingAndSync.test.ts \
+            tests/sessionLookup.test.ts \
+            tests/tokenAndPiiGuard.test.ts \
+            tests/workerCore.test.ts
+
+      - name: Verify Cloudflare Worker bundle excludes Node-only modules
+        run: |
+          npx esbuild src/worker.ts --bundle --platform=browser --format=esm --outfile=/tmp/philoscan-worker.mjs --metafile=/tmp/philoscan-worker-meta.json
+          node -e '
+            const fs = require("fs");
+            const meta = JSON.parse(fs.readFileSync("/tmp/philoscan-worker-meta.json", "utf8"));
+            const inputs = Object.keys(meta.inputs || {});
+            const forbidden = inputs.filter((f) => /(^|\/)(express|nodemailer|dotenv)(\/|$)|^node:|^(fs|path|crypto|net|tls|http|https)$/.test(f));
+            if (forbidden.length > 0) {
+              console.error("Forbidden Node-only modules leaked into Worker bundle:", forbidden);
+              process.exit(1);
+            }
+            console.log("Worker bundle verified clean (" + inputs.length + " modules, " + fs.statSync("/tmp/philoscan-worker.mjs").size + " bytes).");
+          '
+
+      - name: Run Firestore Emulator rules & sync tests (sequential, Java 21)
+        env:
+          FIREBASE_PROJECT_ID: demo-philoscan-rules
+        run: npx --yes firebase-tools emulators:exec --project demo-philoscan-rules --only firestore "npx tsx --test --test-concurrency=1 tests/firestore.rules.test.ts tests/phase2b1.firestoreSync.test.ts tests/phase2b2.submissions.test.ts tests/answerIntegrity.test.ts"
 
       - name: Verify JSON-to-Firestore migration dry-run (read-only)
         run: npx tsx scripts/migrate-json-to-firestore.ts --dry-run
 
       - name: Build frontend and Express server bundle
         run: npm run build
+
+  live-gemini-integration:
+    name: Live Gemini E2E Integration (Manual Only — Never Blocks Deterministic CI)
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run live Gemini student-to-teacher integration tests
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [ -z "$GEMINI_API_KEY" ]; then
+            echo "::notice::GEMINI_API_KEY secret is not configured; live Gemini tests skipped (NOT counted as passed)."
+            exit 0
+          fi
+          npx tsx --test tests/studentTeacherJourney.test.ts tests/studentToTeacherE2E.test.ts
 
   deploy-firestore-rules-and-indexes:
     name: Manual Deploy Firestore Rules & Indexes (Spark Free)

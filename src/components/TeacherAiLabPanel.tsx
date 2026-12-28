@@ -4,6 +4,7 @@
  */
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { resolveApiUrl } from '../lib/apiClient';
 import {
   AlertCircle,
   CheckCircle2,
@@ -245,7 +246,7 @@ export const TeacherAiLabPanel: React.FC<TeacherAiLabPanelProps> = ({
     setIsScoring(true);
     try {
       const headers = await getTeacherRequestHeaders(undefined, { 'Content-Type': 'application/json' });
-      const res = await fetch('/api/ai/lab/score-submissions', {
+      const res = await fetch(resolveApiUrl('/api/ai/lab/score-submissions'), {
         method: 'POST',
         headers,
         body: JSON.stringify({ items: payloadItems }),
@@ -273,7 +274,7 @@ export const TeacherAiLabPanel: React.FC<TeacherAiLabPanelProps> = ({
     setIsAuditing(true);
     try {
       const headers = await getTeacherRequestHeaders(undefined, { 'Content-Type': 'application/json' });
-      const res = await fetch('/api/ai/lab/audit-questions', {
+      const res = await fetch(resolveApiUrl('/api/ai/lab/audit-questions'), {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -355,7 +356,7 @@ export const TeacherAiLabPanel: React.FC<TeacherAiLabPanelProps> = ({
     setIsSearchingSemantic(true);
     try {
       const headers = await getTeacherRequestHeaders(undefined, { 'Content-Type': 'application/json' });
-      const res = await fetch('/api/ai/lab/semantic-search', {
+      const res = await fetch(resolveApiUrl('/api/ai/lab/semantic-search'), {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -397,7 +398,7 @@ export const TeacherAiLabPanel: React.FC<TeacherAiLabPanelProps> = ({
     setIsClustering(true);
     try {
       const headers = await getTeacherRequestHeaders(undefined, { 'Content-Type': 'application/json' });
-      const res = await fetch('/api/ai/lab/semantic-search', {
+      const res = await fetch(resolveApiUrl('/api/ai/lab/semantic-search'), {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -460,7 +461,7 @@ export const TeacherAiLabPanel: React.FC<TeacherAiLabPanelProps> = ({
     setIsAnalyzingDoc(true);
     try {
       const headers = await getTeacherRequestHeaders(undefined, { 'Content-Type': 'application/json' });
-      const res = await fetch('/api/ai/lab/analyze-document', {
+      const res = await fetch(resolveApiUrl('/api/ai/lab/analyze-document'), {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -503,7 +504,7 @@ export const TeacherAiLabPanel: React.FC<TeacherAiLabPanelProps> = ({
     setIsSearchingWeb(true);
     try {
       const headers = await getTeacherRequestHeaders(undefined, { 'Content-Type': 'application/json' });
-      const res = await fetch('/api/ai/lab/web-search', {
+      const res = await fetch(resolveApiUrl('/api/ai/lab/web-search'), {
         method: 'POST',
         headers,
         body: JSON.stringify({ query: q }),

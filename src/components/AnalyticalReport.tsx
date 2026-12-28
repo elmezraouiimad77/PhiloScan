@@ -4,6 +4,7 @@
  */
 
 import React, { useEffect, useMemo, useState } from 'react';
+import { resolveApiUrl } from '../lib/apiClient';
 import {
   ResponsiveContainer,
   BarChart,
@@ -168,7 +169,7 @@ export default function AnalyticalReport({
       const headers = await getTeacherRequestHeaders(undefined, {
         'Content-Type': 'application/json',
       });
-      const res = await fetch(`/api/submissions/${encodeURIComponent(sub.id)}/verify-analysis`, {
+      const res = await fetch(resolveApiUrl(`/api/submissions/${encodeURIComponent(sub.id)}/verify-analysis`), {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -303,7 +304,7 @@ export default function AnalyticalReport({
         await Promise.all(
           pendingSubs.map(async (sub) => {
             try {
-              const res = await fetch(`/api/submissions/${encodeURIComponent(sub.id)}/verify-analysis`, {
+              const res = await fetch(resolveApiUrl(`/api/submissions/${encodeURIComponent(sub.id)}/verify-analysis`), {
                 method: 'POST',
                 headers,
                 body: JSON.stringify({

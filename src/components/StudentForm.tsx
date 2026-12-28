@@ -4,6 +4,7 @@
  */
 
 import React, { useEffect, useMemo, useState } from 'react';
+import { resolveApiUrl } from '../lib/apiClient';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
   User, 
@@ -147,7 +148,7 @@ async function fetchPublicSessionFromServerApi(code: string): Promise<PublicSess
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), 5000) : null;
   try {
-    const resp = await fetch(`/api/sessions/${encodeURIComponent(cleanCode)}`, {
+    const resp = await fetch(resolveApiUrl(`/api/sessions/${encodeURIComponent(cleanCode)}`), {
       method: 'GET',
       headers: { Accept: 'application/json' },
       ...(controller ? { signal: controller.signal } : {}),
@@ -701,7 +702,7 @@ export default function StudentForm({ currentSessionId, onBackToHome, onLockStat
         { 'Content-Type': 'application/json' },
         activeSession.sessionId
       );
-      await fetch(`/api/sessions/${activeSession.sessionId}/monitoring/heartbeat`, {
+      await fetch(resolveApiUrl(`/api/sessions/${activeSession.sessionId}/monitoring/heartbeat`), {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -1749,7 +1750,7 @@ export default function StudentForm({ currentSessionId, onBackToHome, onLockStat
         { 'Content-Type': 'application/json' },
         activeSession?.sessionId
       );
-      await fetch(`/api/sessions/${activeSession?.sessionId}/monitoring/heartbeat`, {
+      await fetch(resolveApiUrl(`/api/sessions/${activeSession?.sessionId}/monitoring/heartbeat`), {
         method: 'POST',
         headers: hbHeaders,
         body: JSON.stringify({
@@ -1788,7 +1789,7 @@ export default function StudentForm({ currentSessionId, onBackToHome, onLockStat
             { 'Content-Type': 'application/json' },
             activeSession.sessionId
           );
-          await fetch(`/api/sessions/${activeSession.sessionId}/monitoring/heartbeat`, {
+          await fetch(resolveApiUrl(`/api/sessions/${activeSession.sessionId}/monitoring/heartbeat`), {
             method: 'POST',
             headers: finalHbHeaders,
             body: JSON.stringify({
@@ -1904,7 +1905,7 @@ export default function StudentForm({ currentSessionId, onBackToHome, onLockStat
 
       // Server-hosted/seeded sessions (without Firestore ownerRef) submit directly through /api/student-submit
       if (!activeSession.ownerRef) {
-        let serverResp = await fetch('/api/student-submit', {
+        let serverResp = await fetch(resolveApiUrl('/api/student-submit'), {
           method: 'POST',
           headers: reqHeaders,
           body: requestBody,
@@ -1919,7 +1920,7 @@ export default function StudentForm({ currentSessionId, onBackToHome, onLockStat
             targetSid,
             { forceRefresh: true }
           );
-          serverResp = await fetch('/api/student-submit', {
+          serverResp = await fetch(resolveApiUrl('/api/student-submit'), {
             method: 'POST',
             headers: reqHeaders,
             body: requestBody,
@@ -1953,7 +1954,7 @@ export default function StudentForm({ currentSessionId, onBackToHome, onLockStat
         return;
       }
 
-      let response = await fetch('/api/submissions/analyze-public', {
+      let response = await fetch(resolveApiUrl('/api/submissions/analyze-public'), {
         method: 'POST',
         headers: reqHeaders,
         body: requestBody,
@@ -1969,7 +1970,7 @@ export default function StudentForm({ currentSessionId, onBackToHome, onLockStat
           targetSid,
           { forceRefresh: true }
         );
-        response = await fetch('/api/submissions/analyze-public', {
+        response = await fetch(resolveApiUrl('/api/submissions/analyze-public'), {
           method: 'POST',
           headers: reqHeaders,
           body: requestBody,

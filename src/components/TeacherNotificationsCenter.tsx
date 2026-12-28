@@ -4,6 +4,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { resolveApiUrl } from '../lib/apiClient';
 import {
   AlertCircle,
   AlertTriangle,
@@ -41,6 +42,7 @@ import {
   fetchPedagogicalNotificationsFromFirestore,
   markPedagogicalNotificationReadInFirestore,
   saveNotificationSettingsToFirestore,
+  subscribeTeacherNotificationsFirestore,
   syncPedagogicalNotificationToFirestore,
 } from '../lib/firestoreSync';
 import type {
@@ -288,9 +290,9 @@ export default function TeacherNotificationsCenter({
     try {
       const headers = await buildAuthHeaders(false);
       const [statusRes, settingsRes, listRes] = await Promise.all([
-        fetch('/api/notifications/provider-status', { headers }),
-        fetch('/api/notifications/settings', { headers }),
-        fetch('/api/notifications', { headers }),
+        fetch(resolveApiUrl('/api/notifications/provider-status'), { headers }),
+        fetch(resolveApiUrl('/api/notifications/settings'), { headers }),
+        fetch(resolveApiUrl('/api/notifications'), { headers }),
       ]);
 
       if (statusRes.ok) {
@@ -332,6 +334,20 @@ export default function TeacherNotificationsCenter({
   useEffect(() => {
     fetchAllNotificationData();
   }, [fetchAllNotificationData]);
+
+  // Live Firestore onSnapshot subscription for teacher-private notifications (create / read / delete)
+  useEffect(() => {
+    if (!auth.currentUser || auth.currentUser.isAnonymous || !auth.currentUser.emailVerified) {
+      return;
+    }
+    const unsub = subscribeTeacherNotificationsFirestore((items, meta) => {
+      setNotifications(items);
+      onUnreadCountChange?.(meta.unreadCount);
+    });
+    return () => {
+      unsub();
+    };
+  }, [onUnreadCountChange]);
 
   // Append real-time incoming SSE notification cleanly
   useEffect(() => {
@@ -386,7 +402,7 @@ export default function TeacherNotificationsCenter({
   const handleMarkRead = async (notifId: string) => {
     try {
       const headers = await buildAuthHeaders(false);
-      const res = await fetch(`/api/notifications/${encodeURIComponent(notifId)}/read`, {
+      const res = await fetch(resolveApiUrl(`/api/notifications/${encodeURIComponent(notifId)}/read`), {
         method: 'PATCH',
         headers,
       });
@@ -410,7 +426,7 @@ export default function TeacherNotificationsCenter({
     if (unreadCount === 0) return;
     try {
       const headers = await buildAuthHeaders(false);
-      const res = await fetch('/api/notifications/mark-all-read', {
+      const res = await fetch(resolveApiUrl('/api/notifications/mark-all-read'), {
         method: 'PATCH',
         headers,
       });
@@ -430,7 +446,7 @@ export default function TeacherNotificationsCenter({
   const handleDeleteNotification = async (notifId: string) => {
     try {
       const headers = await buildAuthHeaders(false);
-      const res = await fetch(`/api/notifications/${encodeURIComponent(notifId)}`, {
+      const res = await fetch(resolveApiUrl(`/api/notifications/${encodeURIComponent(notifId)}`), {
         method: 'DELETE',
         headers,
       });
@@ -459,7 +475,7 @@ export default function TeacherNotificationsCenter({
     setEvaluatingSession(true);
     try {
       const headers = await buildAuthHeaders(true);
-      const res = await fetch('/api/notifications/evaluate-session', {
+      const res = await fetch(resolveApiUrl('/api/notifications/evaluate-session'), {
         method: 'POST',
         headers,
         body: JSON.stringify({ sessionId: targetId }),
@@ -531,7 +547,7 @@ export default function TeacherNotificationsCenter({
     setSavingSettings(true);
     try {
       const headers = await buildAuthHeaders(true);
-      const res = await fetch('/api/notifications/settings', {
+      const res = await fetch(resolveApiUrl('/api/notifications/settings'), {
         method: 'PUT',
         headers,
         body: JSON.stringify(settings),
@@ -572,7 +588,7 @@ export default function TeacherNotificationsCenter({
     setTestingEmail(true);
     try {
       const headers = await buildAuthHeaders(true);
-      const res = await fetch('/api/notifications/test-email', {
+      const res = await fetch(resolveApiUrl('/api/notifications/test-email'), {
         method: 'POST',
         headers,
         body: JSON.stringify({ email: addr }),
@@ -628,7 +644,7 @@ export default function TeacherNotificationsCenter({
     setTestingWhatsapp(true);
     try {
       const headers = await buildAuthHeaders(true);
-      const res = await fetch('/api/notifications/test-whatsapp', {
+      const res = await fetch(resolveApiUrl('/api/notifications/test-whatsapp'), {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -667,7 +683,7 @@ export default function TeacherNotificationsCenter({
   const handleDisconnectChannel = async (channel: 'email' | 'whatsapp' | 'external') => {
     try {
       const headers = await buildAuthHeaders(true);
-      const res = await fetch('/api/notifications/disconnect', {
+      const res = await fetch(resolveApiUrl('/api/notifications/disconnect'), {
         method: 'POST',
         headers,
         body: JSON.stringify({ channel }),

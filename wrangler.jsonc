@@ -1,0 +1,22 @@
+{
+  // Non-secret Cloudflare Workers Free configuration template for PhiloScan.
+  // DO NOT put secrets in this file. Use `wrangler secret put <NAME>` or GitHub Secrets:
+  //   - ANALYSIS_HMAC_SECRET
+  //   - GEMINI_API_KEY
+  //   - RESEND_API_KEY (optional)
+  //   - WHATSAPP_CLOUD_TOKEN (optional)
+  //   - WHATSAPP_PHONE_NUMBER_ID (optional)
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "philoscan-api",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-08-04",
+  "compatibility_flags": ["nodejs_compat"],
+  "vars": {
+    "NODE_ENV": "production",
+    "FIREBASE_PROJECT_ID": "project-ae3ca3a5-d34f-42a5-a4a",
+    "FIRESTORE_DATABASE_ID": "ai-studio-d15e3b81-015e-4e2a-bd5c-ec61f18d0bde",
+    "REQUIRE_APP_CHECK": "true",
+    "ALLOW_MISSING_APP_CHECK_IN_DEV": "false",
+    "ALLOWED_CORS_ORIGINS": "https://project-ae3ca3a5-d34f-42a5-a4a.web.app,https://project-ae3ca3a5-d34f-42a5-a4a.firebaseapp.com"
+  }
+}

@@ -4,6 +4,7 @@
  */
 
 import React, { useState } from 'react';
+import { resolveApiUrl } from './lib/apiClient';
 import { motion } from 'motion/react';
 import { 
   Sparkles, 
@@ -143,7 +144,7 @@ export default function App() {
     setIsSubmittingContact(true);
     setContactError(null);
     try {
-      const res = await fetch('/api/contact', {
+      const res = await fetch(resolveApiUrl('/api/contact'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -189,7 +190,7 @@ export default function App() {
         throw new Error('يرجى تسجيل الدخول في فضاء الأستاذ أو الإدارة أولاً لإرسال البلاغ بأمان.');
       }
 
-      const res = await fetch('/api/reports', {
+      const res = await fetch(resolveApiUrl('/api/reports'), {
         method: 'POST',
         headers,
         body: JSON.stringify({

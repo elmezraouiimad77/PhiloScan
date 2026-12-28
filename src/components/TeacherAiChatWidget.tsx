@@ -1,4 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
+import { resolveApiUrl } from '../lib/apiClient';
 import { Send, X, Sparkles, AlertCircle, RefreshCw, GraduationCap, MinusCircle, Globe, ExternalLink } from 'lucide-react';
 import { StudentSubmission } from '../types';
 import PhiloScanLogo from './PhiloScanLogo';
@@ -136,7 +137,7 @@ export const TeacherAiChatWidget: React.FC<TeacherAiChatWidgetProps> = ({
       const headers = await getTeacherRequestHeaders(undefined, {
         'Content-Type': 'application/json',
       });
-      const res = await fetch('/api/ai/teacher-chat', {
+      const res = await fetch(resolveApiUrl('/api/ai/teacher-chat'), {
         method: 'POST',
         headers,
         body: JSON.stringify({

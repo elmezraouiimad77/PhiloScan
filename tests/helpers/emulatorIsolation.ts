@@ -14,7 +14,7 @@ import {
 
 export const DEMO_PROJECT_ID = 'demo-philoscan-rules';
 export const EXPECTED_DRAFT_RULES_SHA256 =
-  '078eff0dc7d4d43fa33b5ea9ee918bb5f218ff8b7d47895a69e39c991f5c70ba';
+  'b5753336955abdc7bf699d79635df55b51a22126312e5dbd514039b639d0a383';
 export const EXPECTED_PROD_DATABASE_ID =
   'ai-studio-d15e3b81-015e-4e2a-bd5c-ec61f18d0bde';
 

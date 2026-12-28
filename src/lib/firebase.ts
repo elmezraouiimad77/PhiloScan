@@ -4,6 +4,7 @@
  */
 
 import { initializeApp, getApps, getApp, FirebaseApp } from 'firebase/app';
+import { resolveApiUrl } from './apiClient';
 import { getAuth, signInAnonymously, signOut, User } from 'firebase/auth';
 import { getFirestore, doc, getDocFromServer } from 'firebase/firestore';
 import { initializeAppCheck, ReCaptchaEnterpriseProvider, getToken, AppCheck } from 'firebase/app-check';
@@ -299,7 +300,7 @@ async function getOrIssueStudentGuestToken(
 
   try {
     // Phase C1.3: Never send a client-generated guestUid; the server issues and binds the identity.
-    const resp = await fetch('/api/student-session', {
+    const resp = await fetch(resolveApiUrl('/api/student-session'), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',

@@ -2612,4 +2612,196 @@ test('20. C1.4.1 Rejects orphan or mismatched publicSessions and ownerLinks crea
   await assertFails(badLinkBatch.commit());
 });
 
+test('21. /submissions short-circuit hardening blocks student teacher-field injection, malformed updates, and foreign teacher writes', async () => {
+  const sessionId = 'SESS_HARDEN_21';
+  const ownerRef = 'own_77777777777777777777777777777721';
+  const studentUid = 'stu_harden_21';
+  const subId = `${sessionId}_${studentUid}`;
+
+  await seedTeacher('tch_owner_21', 'owner21@example.ma');
+  await seedTeacher('tch_foreign_21', 'foreign21@example.ma');
+  await seedSessionBundle(sessionId, 'tch_owner_21', ownerRef, true);
+
+  const studentDb = testEnv.authenticatedContext(studentUid, {
+    firebase: { sign_in_provider: 'anonymous' },
+  }).firestore();
+  const ownerDb = testEnv.authenticatedContext('tch_owner_21', {
+    email: 'owner21@example.ma',
+    email_verified: true,
+    firebase: { sign_in_provider: 'google.com' },
+  }).firestore();
+  const foreignDb = testEnv.authenticatedContext('tch_foreign_21', {
+    email: 'foreign21@example.ma',
+    email_verified: true,
+    firebase: { sign_in_provider: 'google.com' },
+  }).firestore();
+
+  const validHash = 'a'.repeat(64);
+  const validHmac = 'b'.repeat(64);
+  const basePayload = {
+    id: subId,
+    studentAuthUid: studentUid,
+    studentName: 'Student 21',
+    sessionId,
+    ownerRef,
+    answers: { q1: 'Philosophical answer' },
+    analysis: { summary: 'Initial summary' },
+    teacherNotes: '',
+    deliveryReceiptId: 'rcpt_21_valid',
+    deliveredAt: new Date().toISOString(),
+    deliveryChannel: 'realtime_direct',
+    reliabilityIndex: 92,
+    signedEnvelope: {
+      schemaVersion: 1,
+      submissionId: subId,
+      sessionId,
+      studentAuthUid: studentUid,
+      answersHash: validHash,
+      analysisHash: validHash,
+      analysisOrigin: 'heuristic',
+      signedAt: new Date().toISOString(),
+      jti: 'jti_test_21_valid',
+      hmac: validHmac,
+    },
+    submittedAt: serverTimestamp(),
+  };
+
+  // 1. Student injecting non-empty teacherNotes -> denied
+  await assertFails(
+    setDoc(doc(studentDb, 'submissions', subId), {
+      ...basePayload,
+      teacherNotes: 'Injected teacher approval',
+    })
+  );
+
+  // 2. Student injecting non-null overriddenClassification -> denied
+  await assertFails(
+    setDoc(doc(studentDb, 'submissions', subId), {
+      ...basePayload,
+      overriddenClassification: 'excellent',
+    })
+  );
+
+  // 3. Valid full-payload student submission (with empty teacherNotes) -> allowed
+  await assertSucceeds(setDoc(doc(studentDb, 'submissions', subId), basePayload));
+
+  // 4. Forged duplicate retry with same deterministic ID -> denied
+  await assertFails(
+    setDoc(doc(studentDb, 'submissions', subId), {
+      ...basePayload,
+      answers: { q1: 'Tampered retry answer' },
+    })
+  );
+
+  // 5. Foreign teacher update -> denied
+  await assertFails(
+    updateDoc(doc(foreignDb, 'submissions', subId), {
+      teacherNotes: 'Foreign teacher note',
+      cloudSyncedAt: serverTimestamp(),
+    })
+  );
+
+  // 6. Malformed update with wrong type for immutable fields -> denied cleanly
+  await assertFails(
+    updateDoc(doc(ownerDb, 'submissions', subId), {
+      sessionId: 12345,
+      cloudSyncedAt: serverTimestamp(),
+    })
+  );
+
+  // 7. Student attempting update -> denied
+  await assertFails(
+    updateDoc(doc(studentDb, 'submissions', subId), {
+      studentName: 'Renamed by student',
+    })
+  );
+
+  // 8. Owner teacher valid update -> allowed
+  await assertSucceeds(
+    updateDoc(doc(ownerDb, 'submissions', subId), {
+      teacherNotes: 'Verified pedagogical note',
+      overriddenClassification: 'developing',
+      cloudSyncedAt: serverTimestamp(),
+    })
+  );
+});
+
+test('22. /users/{uid}/notifications enforces teacher CRUD, immutable fields, and strict cross-teacher isolation', async () => {
+  await seedTeacher('tch_notif_a', 'notifa@example.ma');
+  await seedTeacher('tch_notif_b', 'notifb@example.ma');
+
+  const ownerDb = testEnv.authenticatedContext('tch_notif_a', {
+    email: 'notifa@example.ma',
+    email_verified: true,
+    firebase: { sign_in_provider: 'google.com' },
+  }).firestore();
+  const foreignDb = testEnv.authenticatedContext('tch_notif_b', {
+    email: 'notifb@example.ma',
+    email_verified: true,
+    firebase: { sign_in_provider: 'google.com' },
+  }).firestore();
+  const anonDb = testEnv.authenticatedContext('stu_anon_22', {
+    firebase: { sign_in_provider: 'anonymous' },
+  }).firestore();
+
+  const notifId = 'notif_22_001';
+  const notifRefPath = `users/tch_notif_a/notifications/${notifId}`;
+  const validNotif = {
+    id: notifId,
+    teacherId: 'tch_notif_a',
+    teacherEmail: 'notifa@example.ma',
+    title: 'تنبيه بيداغوجي حول التفكير النقدي',
+    indicatorType: 'critical_thinking_difficulty',
+    indicatorLabel: 'صعوبة التفكير النقدي',
+    category: 'class_alert',
+    sessionId: 'SESS_NOTIF_22',
+    sessionTitle: 'جلسة تجريبية',
+    classNameLabel: '1 علوم تجريبية',
+    gradeLevel: 'الأولى باكالوريا',
+    summary: 'مؤشر أولي يحتاج إلى مواكبة تربوية.',
+    priority: 'مهم',
+    recommendation: 'إدراج وضعية إشكالية تفاعلية.',
+    reportPath: '/report/SESS_NOTIF_22',
+    isRead: false,
+    createdAt: new Date().toISOString(),
+  };
+
+  // 1. Anonymous user cannot create or read
+  await assertFails(setDoc(doc(anonDb, notifRefPath), validNotif));
+  await assertFails(getDoc(doc(anonDb, notifRefPath)));
+
+  // 2. Owner teacher cannot spoof another teacherId on create
+  await assertFails(
+    setDoc(doc(ownerDb, notifRefPath), { ...validNotif, teacherId: 'tch_notif_b' })
+  );
+
+  // 3. Owner teacher valid create -> allowed
+  await assertSucceeds(setDoc(doc(ownerDb, notifRefPath), validNotif));
+
+  // 4. Owner teacher get & list -> allowed
+  await assertSucceeds(getDoc(doc(ownerDb, notifRefPath)));
+  await assertSucceeds(getDocs(collection(ownerDb, 'users/tch_notif_a/notifications')));
+
+  // 5. Foreign teacher get, list, update, delete -> denied
+  await assertFails(getDoc(doc(foreignDb, notifRefPath)));
+  await assertFails(getDocs(collection(foreignDb, 'users/tch_notif_a/notifications')));
+  await assertFails(
+    updateDoc(doc(foreignDb, notifRefPath), { isRead: true, readAt: new Date().toISOString() })
+  );
+  await assertFails(deleteDoc(doc(foreignDb, notifRefPath)));
+
+  // 6. Owner cannot mutate immutable title or teacherId on update
+  await assertFails(
+    updateDoc(doc(ownerDb, notifRefPath), { title: 'Tampered title' })
+  );
+
+  // 7. Owner mark-read update -> allowed
+  await assertSucceeds(
+    updateDoc(doc(ownerDb, notifRefPath), { isRead: true, readAt: new Date().toISOString() })
+  );
+
+  // 8. Owner delete -> allowed
+  await assertSucceeds(deleteDoc(doc(ownerDb, notifRefPath)));
+});
+
 

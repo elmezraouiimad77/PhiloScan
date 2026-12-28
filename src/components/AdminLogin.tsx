@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { resolveApiUrl } from '../lib/apiClient';
 import { motion } from 'motion/react';
 import { ShieldCheck, Mail, Lock, AlertCircle, Loader2, ArrowRight } from 'lucide-react';
 import { GoogleAuthProvider, signInWithPopup } from 'firebase/auth';
@@ -59,7 +60,7 @@ export default function AdminLogin({ onLoginSuccess, onBackToHome }: AdminLoginP
         getAppCheckTokenHeader(false),
       ]);
 
-      const response = await fetch('/api/teacher/login', {
+      const response = await fetch(resolveApiUrl('/api/teacher/login'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -109,7 +110,7 @@ export default function AdminLogin({ onLoginSuccess, onBackToHome }: AdminLoginP
     try {
       const appCheckHeaders = await getAppCheckTokenHeader(false);
       const firebaseIdToken = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => '') : '';
-      const response = await fetch('/api/teacher/login', {
+      const response = await fetch(resolveApiUrl('/api/teacher/login'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

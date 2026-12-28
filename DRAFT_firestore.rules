@@ -604,16 +604,24 @@ service cloud.firestore {
       // Phase C1.3: Unauthenticated (request.auth == null) submissions strictly denied.
       // Note: signedEnvelope shape is validated by isValidSignedEnvelope when present,
       // but cryptographic authenticity MUST be verified server-side via HMAC-SHA256.
-      allow create: if isValidId(submissionId) && isValidSubmission(incoming()) && isSignedIn() && (
+      allow create: if isSignedIn() && isValidId(submissionId) && (
         (
           isStudentAnon() &&
+          'sessionId' in incoming() &&
+          incoming().sessionId is string &&
+          isValidId(incoming().sessionId) &&
           submissionId == (incoming().sessionId + '_' + request.auth.uid) &&
           (!('id' in incoming()) || incoming().id == submissionId) &&
+          'studentAuthUid' in incoming() &&
           incoming().studentAuthUid == request.auth.uid &&
+          'submittedAt' in incoming() &&
           incoming().submittedAt == request.time &&
           !('teacherId' in incoming()) &&
           !('teacherEmail' in incoming()) &&
           !('signatureIntegrity' in incoming()) &&
+          (!('teacherNotes' in incoming()) || incoming().teacherNotes == '') &&
+          (!('overriddenClassification' in incoming()) || incoming().overriddenClassification == null) &&
+          isValidSubmission(incoming()) &&
           (!('signedEnvelope' in incoming()) || isValidSignedEnvelope(
             incoming().signedEnvelope,
             submissionId,
@@ -628,7 +636,12 @@ service cloud.firestore {
           (isTeacherActive(request.auth.uid) || isAdmin()) &&
           'teacherId' in incoming() &&
           incoming().teacherId == request.auth.uid &&
+          'cloudSyncedAt' in incoming() &&
           incoming().cloudSyncedAt == request.time &&
+          'sessionId' in incoming() &&
+          incoming().sessionId is string &&
+          isValidId(incoming().sessionId) &&
+          isValidSubmission(incoming()) &&
           exists(/databases/$(database)/documents/sessions/$(incoming().sessionId)) &&
           get(/databases/$(database)/documents/sessions/$(incoming().sessionId)).data.teacherId == request.auth.uid &&
           incoming().ownerRef == get(/databases/$(database)/documents/sessions/$(incoming().sessionId)).data.ownerRef
@@ -658,8 +671,9 @@ service cloud.firestore {
           )
         );
 
-      allow update: if isValidId(submissionId) && isSignedIn() && isValidSubmission(incoming()) &&
+      allow update: if isSignedIn() &&
         isRealUser() &&
+        isValidId(submissionId) &&
         (isTeacherActive(request.auth.uid) || isAdmin()) &&
         (
           ('teacherId' in existing() && existing().teacherId == request.auth.uid) ||
@@ -668,20 +682,28 @@ service cloud.firestore {
             get(/databases/$(database)/documents/sessions/$(existing().sessionId)).data.teacherId == request.auth.uid
           )
         ) &&
+        'sessionId' in incoming() &&
+        incoming().sessionId is string &&
         incoming().sessionId == existing().sessionId &&
+        'ownerRef' in incoming() &&
+        incoming().ownerRef is string &&
         incoming().ownerRef == existing().ownerRef &&
+        'studentAuthUid' in incoming() &&
+        incoming().studentAuthUid is string &&
         incoming().studentAuthUid == existing().studentAuthUid &&
         (
           (!('teacherId' in existing()) && (!('teacherId' in incoming()) || incoming().teacherId == request.auth.uid)) ||
           ('teacherId' in existing() && incoming().teacherId == existing().teacherId)
         ) &&
         (!('teacherEmail' in existing()) || !('teacherEmail' in incoming()) || incoming().teacherEmail == existing().teacherEmail) &&
+        'cloudSyncedAt' in incoming() &&
         incoming().cloudSyncedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'teacherNotes', 'overriddenClassification', 'deliveryReceiptId',
           'deliveredAt', 'cloudSyncedAt', 'studentName',
           'analysis', 'signedEnvelope', 'teacherId', 'teacherEmail', 'localUpdatedAt'
-        ]);
+        ]) &&
+        isValidSubmission(incoming());
 
       allow delete: if isValidId(submissionId) && isSignedIn() &&
         isRealUser() &&
@@ -958,28 +980,26 @@ service cloud.firestore {
                  data.createdAt is string && data.createdAt.size() <= 40;
         }
 
-        allow get: if isSignedIn() && isValidId(userId) && isValidId(notificationId) && isRealUser() && (isTeacherActive(request.auth.uid) || isAdmin()) && request.auth.uid == userId;
-        allow list: if isSignedIn() && isValidId(userId) && isRealUser() && (isTeacherActive(request.auth.uid) || isAdmin()) && request.auth.uid == userId;
+        allow get: if isSignedIn() && isRealUser() && isValidId(userId) && isValidId(notificationId) && request.auth.uid == userId && (isTeacherActive(request.auth.uid) || isAdmin());
+        allow list: if isSignedIn() && isRealUser() && isValidId(userId) && request.auth.uid == userId && (isTeacherActive(request.auth.uid) || isAdmin());
 
-        allow create: if isSignedIn() && isValidId(userId) && isValidId(notificationId) &&
-                      isValidPedagogicalNotification(incoming()) &&
-                      isRealUser() &&
-                      (isTeacherActive(request.auth.uid) || isAdmin()) &&
+        allow create: if isSignedIn() && isRealUser() && isValidId(userId) && isValidId(notificationId) &&
                       request.auth.uid == userId &&
-                      incoming().id == notificationId &&
-                      incoming().teacherId == request.auth.uid;
-
-        allow update: if isSignedIn() && isValidId(userId) && isValidId(notificationId) &&
-                      isValidPedagogicalNotification(incoming()) &&
-                      isRealUser() &&
                       (isTeacherActive(request.auth.uid) || isAdmin()) &&
-                      request.auth.uid == userId &&
-                      incoming().id == existing().id &&
-                      incoming().teacherId == existing().teacherId &&
-                      incoming().createdAt == existing().createdAt &&
-                      incoming().diff(existing()).affectedKeys().hasOnly(['isRead', 'readAt']);
+                      'id' in incoming() && incoming().id == notificationId &&
+                      'teacherId' in incoming() && incoming().teacherId == request.auth.uid &&
+                      isValidPedagogicalNotification(incoming());
 
-        allow delete: if isSignedIn() && isValidId(userId) && isValidId(notificationId) && isRealUser() && (isTeacherActive(request.auth.uid) || isAdmin()) && request.auth.uid == userId;
+        allow update: if isSignedIn() && isRealUser() && isValidId(userId) && isValidId(notificationId) &&
+                      request.auth.uid == userId &&
+                      (isTeacherActive(request.auth.uid) || isAdmin()) &&
+                      'id' in incoming() && incoming().id == existing().id &&
+                      'teacherId' in incoming() && incoming().teacherId == existing().teacherId &&
+                      'createdAt' in incoming() && incoming().createdAt == existing().createdAt &&
+                      incoming().diff(existing()).affectedKeys().hasOnly(['isRead', 'readAt']) &&
+                      isValidPedagogicalNotification(incoming());
+
+        allow delete: if isSignedIn() && isRealUser() && isValidId(userId) && isValidId(notificationId) && request.auth.uid == userId && (isTeacherActive(request.auth.uid) || isAdmin());
       }
     }
 

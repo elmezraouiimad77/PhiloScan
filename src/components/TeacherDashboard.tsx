@@ -4,6 +4,7 @@
  */
 
 import React, { useState, useEffect } from 'react';
+import { resolveApiUrl, shouldUseServerSseStream } from '../lib/apiClient';
 import { motion, AnimatePresence } from 'motion/react';
 import { auth, db, getTeacherRequestHeaders } from '../lib/firebase';
 import {
@@ -76,6 +77,8 @@ import {
   saveSubmissionToFirestore,
   deleteSubmissionInFirestore,
   subscribeTeacherSubmissionsFirestore,
+  subscribeTeacherSessionsFirestore,
+  subscribeTeacherNotificationsFirestore,
   fetchSubmissionsFromFirestore,
   fetchSubmissionsFromFirestoreDetailed,
   fetchSessionsFromFirestore,
@@ -750,7 +753,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
         const loginHeaders = await getTeacherRequestHeaders(firebaseIdToken, {
           'Content-Type': 'application/json',
         });
-        const response = await fetch('/api/teacher/login', {
+        const response = await fetch(resolveApiUrl('/api/teacher/login'), {
           method: 'POST',
           headers: loginHeaders,
           body: JSON.stringify(payload)
@@ -1061,7 +1064,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
         for (const sub of candidates) {
           if (cancelled) break;
           try {
-            const resp = await fetch('/api/submissions/enrich-ai', {
+            const resp = await fetch(resolveApiUrl('/api/submissions/enrich-ai'), {
               method: 'POST',
               headers,
               body: JSON.stringify({
@@ -1146,7 +1149,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
         'Content-Type': 'application/json',
       }).catch(() => ({} as Record<string, string>));
       if (!headers['Authorization']) return false;
-      const resp = await fetch('/api/sessions', {
+      const resp = await fetch(resolveApiUrl('/api/sessions'), {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -1191,7 +1194,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
           ? `/api/sessions/${encodeURIComponent(sessionId)}/toggle-supervised`
           : `/api/sessions/${encodeURIComponent(sessionId)}/toggle-freeze`;
       const bodyPayload = mode === 'supervised' ? { supervisedMode: value } : { isFrozen: value };
-      const resp = await fetch(endpoint, {
+      const resp = await fetch(resolveApiUrl(endpoint), {
         method: 'POST',
         headers,
         body: JSON.stringify(bodyPayload),
@@ -1443,7 +1446,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
     const pollLiveStats = async () => {
       try {
         const headers = await getTeacherRequestHeaders(teacherSession?.token);
-        const response = await fetch(`/api/sessions/${selectedSessionId}/monitoring`, { headers });
+        const response = await fetch(resolveApiUrl(`/api/sessions/${selectedSessionId}/monitoring`), { headers });
         if (response.ok) {
           const data = await response.json();
           setLiveProctoringData(data);
@@ -1715,7 +1718,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
       const profileHeaders = await getTeacherRequestHeaders(teacherSession?.token, {
         'Content-Type': 'application/json',
       });
-      const response = await fetch('/api/teacher/profile', {
+      const response = await fetch(resolveApiUrl('/api/teacher/profile'), {
         method: 'PUT',
         headers: profileHeaders,
         body: JSON.stringify({
@@ -2269,7 +2272,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
         try {
           const headers = await getTeacherRequestHeaders(teacherSessionRef.current?.token);
           if (!headers['Authorization']) return [] as DiagnosticSession[];
-          const resp = await fetch('/api/sessions', { headers });
+          const resp = await fetch(resolveApiUrl('/api/sessions'), { headers });
           if (!resp.ok) return [] as DiagnosticSession[];
           const json = await resp.json().catch(() => ({}));
           return Array.isArray(json?.sessions) ? (json.sessions as DiagnosticSession[]) : [];
@@ -2559,7 +2562,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
     if (teacherSession?.role !== 'admin') return;
     try {
       const headers = await getTeacherRequestHeaders(teacherSession?.token);
-      const response = await fetch('/api/admin/overview', { headers });
+      const response = await fetch(resolveApiUrl('/api/admin/overview'), { headers });
       if (response.ok) {
         const data = await response.json();
         setAdminOverview(data);
@@ -2576,7 +2579,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
     if (teacherSession?.role !== 'admin') return;
     try {
       const headers = await getTeacherRequestHeaders(teacherSession?.token);
-      const response = await fetch(`/api/admin/teachers?role=admin`, { headers });
+      const response = await fetch(resolveApiUrl(`/api/admin/teachers?role=admin`), { headers });
       if (response.ok) {
         const data = await response.json();
         const list = data.teachers || [];
@@ -2593,7 +2596,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
     setIsLoadingReports(true);
     try {
       const headers = await getTeacherRequestHeaders(teacherSession?.token);
-      const response = await fetch(`/api/reports?role=admin`, { headers });
+      const response = await fetch(resolveApiUrl(`/api/reports?role=admin`), { headers });
       if (response.ok) {
         const data = await response.json();
         setUserReports(data.reports || []);
@@ -2610,7 +2613,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
       const headers = await getTeacherRequestHeaders(teacherSession?.token, {
         'Content-Type': 'application/json',
       });
-      const response = await fetch(`/api/reports/${reportId}`, {
+      const response = await fetch(resolveApiUrl(`/api/reports/${reportId}`), {
         method: 'PUT',
         headers,
         body: JSON.stringify({
@@ -2637,7 +2640,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
     setIsLoadingContactMessages(true);
     try {
       const headers = await getTeacherRequestHeaders(teacherSession?.token);
-      const response = await fetch('/api/contact', { headers });
+      const response = await fetch(resolveApiUrl('/api/contact'), { headers });
       if (response.ok) {
         const data = await response.json();
         setContactMessages(Array.isArray(data.contactMessages) ? data.contactMessages : []);
@@ -2654,7 +2657,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
       const headers = await getTeacherRequestHeaders(teacherSession?.token, {
         'Content-Type': 'application/json',
       });
-      const response = await fetch(`/api/contact/${encodeURIComponent(msgId)}`, {
+      const response = await fetch(resolveApiUrl(`/api/contact/${encodeURIComponent(msgId)}`), {
         method: 'PUT',
         headers,
         body: JSON.stringify({ status }),
@@ -2674,7 +2677,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
   const handleDeleteContactMessage = async (msgId: string) => {
     try {
       const headers = await getTeacherRequestHeaders(teacherSession?.token);
-      const response = await fetch(`/api/contact/${encodeURIComponent(msgId)}`, {
+      const response = await fetch(resolveApiUrl(`/api/contact/${encodeURIComponent(msgId)}`), {
         method: 'DELETE',
         headers,
       });
@@ -2694,7 +2697,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
     setSystemDiagnostics((prev) => ({ ...prev, checking: true, error: null }));
     const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
     try {
-      const res = await fetch('/api/health');
+      const res = await fetch(resolveApiUrl('/api/health'));
       const endedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
       const latencyMs = Math.max(1, Math.round(endedAt - startedAt));
       const data = await res.json().catch(() => ({}));
@@ -2815,7 +2818,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
           const headers = await getTeacherRequestHeaders(teacherSession?.token, {
             Accept: 'text/event-stream',
           });
-          const res = await fetch('/api/realtime/teacher-stream', {
+          const res = await fetch(resolveApiUrl('/api/realtime/teacher-stream'), {
             method: 'GET',
             headers,
             signal: sseAbort.signal,
@@ -2859,7 +2862,12 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
           }
         }
       };
-      startAuthenticatedSse();
+      if (shouldUseServerSseStream()) {
+        startAuthenticatedSse();
+      } else {
+        // Split-hosting (e.g. Cloudflare Workers): Firestore onSnapshot handles realtime delivery
+        setRealtimeStatus(navigator.onLine ? 'connected' : 'offline');
+      }
 
       // Backup reconciliation polling every 25 seconds when visible
       const intervalId = setInterval(() => {
@@ -2876,7 +2884,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
         try {
           const headers = await getTeacherRequestHeaders(teacherSession?.token);
           if (!headers['Authorization'] && !headers['x-firebase-id-token']) return;
-          const res = await fetch('/api/notifications', { headers });
+          const res = await fetch(resolveApiUrl('/api/notifications'), { headers });
           if (res.ok) {
             const data = await res.json();
             if (typeof data?.unreadCount === 'number') {
@@ -2895,6 +2903,58 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
       };
     }
   }, [loggedInTeacher, firebaseTeacherUid, teacherSession?.role, teacherSession?.token]);
+
+  // Live Firestore onSnapshot listener for teacher-owned sessions (replaces SSE session:created/updated/deleted)
+  useEffect(() => {
+    if (!loggedInTeacher || !firebaseTeacherUid) return;
+    const unsubSessions = subscribeTeacherSessionsFirestore((cloudSessions, meta) => {
+      setSessions((prev) => {
+        const cloudIds = new Set(cloudSessions.map((s) => String(s.sessionId).toUpperCase().trim()));
+        const localOnly = prev.filter((s) => {
+          const id = String(s.sessionId || '').toUpperCase().trim();
+          return id && !cloudIds.has(id) && s.syncState !== 'synced';
+        });
+        const merged = [...cloudSessions, ...localOnly].sort((a, b) =>
+          String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+        );
+        saveLocalSessions(merged);
+        return merged;
+      });
+      if (meta.authoritative) {
+        setLiveSyncMeta((prev) => ({
+          ...prev,
+          lastUpdatedAt: new Date().toISOString(),
+        }));
+      }
+    });
+    return () => {
+      unsubSessions();
+    };
+  }, [loggedInTeacher, firebaseTeacherUid]);
+
+  // Live Firestore onSnapshot listener for teacher-private notifications at users/{uid}/notifications
+  useEffect(() => {
+    if (!loggedInTeacher || !firebaseTeacherUid) return;
+    let initialLoaded = false;
+    const seenIds = new Set<string>();
+    const unsubNotifs = subscribeTeacherNotificationsFirestore((items, meta) => {
+      setPedagogicalUnreadCount(meta.unreadCount);
+      if (initialLoaded) {
+        const newest = items.find((n) => n.id && !seenIds.has(n.id));
+        if (newest && newest.deliveryLog?.inApp !== false) {
+          setLivePedagogicalNotif(newest);
+        }
+      }
+      seenIds.clear();
+      items.forEach((n) => {
+        if (n.id) seenIds.add(n.id);
+      });
+      initialLoaded = true;
+    });
+    return () => {
+      unsubNotifs();
+    };
+  }, [loggedInTeacher, firebaseTeacherUid]);
 
   // Live Firestore onSnapshot listener scoped across teacherId + owned synced sessionIds (catches student-created submissions)
   const sessionsKeyForSubListener = Array.from(
@@ -3017,7 +3077,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
         const headers = await getTeacherRequestHeaders(firebaseIdToken, {
           'Content-Type': 'application/json',
         });
-        const res = await fetch('/api/teacher/login', {
+        const res = await fetch(resolveApiUrl('/api/teacher/login'), {
           method: 'POST',
           headers,
           body: JSON.stringify({
@@ -3148,7 +3208,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
             const loginHeaders = await getTeacherRequestHeaders(firebaseIdToken, {
               'Content-Type': 'application/json',
             });
-            const response = await fetch('/api/teacher/login', {
+            const response = await fetch(resolveApiUrl('/api/teacher/login'), {
               method: 'POST',
               headers: loginHeaders,
               body: JSON.stringify(payload)
@@ -3286,7 +3346,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
       const loginHeaders = await getTeacherRequestHeaders(firebaseIdToken, {
         'Content-Type': 'application/json',
       });
-      const response = await fetch('/api/teacher/login', {
+      const response = await fetch(resolveApiUrl('/api/teacher/login'), {
         method: 'POST',
         headers: loginHeaders,
         body: JSON.stringify(payload)
@@ -3406,7 +3466,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
         let serverFallbackSession: DiagnosticSession | null = null;
         if (mirrorHeaders['Authorization']) {
           try {
-            const serverResp = await fetch('/api/sessions', {
+            const serverResp = await fetch(resolveApiUrl('/api/sessions'), {
               method: 'POST',
               headers: mirrorHeaders,
               body: JSON.stringify({
@@ -3573,7 +3633,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
       const geminiHeaders = await getTeacherRequestHeaders(teacherSession?.token, {
         'Content-Type': 'application/json',
       });
-      const response = await fetch(`/api/submissions/${studentId}/analyze-gemini`, {
+      const response = await fetch(resolveApiUrl(`/api/submissions/${studentId}/analyze-gemini`), {
         method: 'POST',
         headers: geminiHeaders,
         body: JSON.stringify({
@@ -3651,7 +3711,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
       const headers = await getTeacherRequestHeaders(teacherSession?.token, {
         'Content-Type': 'application/json',
       });
-      const res = await fetch(`/api/submissions/${encodeURIComponent(sub.id)}/verify-analysis`, {
+      const res = await fetch(resolveApiUrl(`/api/submissions/${encodeURIComponent(sub.id)}/verify-analysis`), {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -3849,7 +3909,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
       const headers = await getTeacherRequestHeaders(teacherSession?.token, {
         'Content-Type': 'application/json',
       });
-      const res = await fetch(`/api/admin/teachers/${encodeURIComponent(teacherId)}?role=admin`, {
+      const res = await fetch(resolveApiUrl(`/api/admin/teachers/${encodeURIComponent(teacherId)}?role=admin`), {
         method: 'PUT',
         headers,
         body: JSON.stringify({ isDisabled: nextDisabled }),
@@ -3898,7 +3958,7 @@ export default function TeacherDashboard({ onBackToHome }: TeacherDashboardProps
         setActionLoading(true);
         try {
           const delHeaders = await getTeacherRequestHeaders(teacherSession?.token);
-          const response = await fetch(`/api/admin/teachers/${teacherId}?role=admin`, {
+          const response = await fetch(resolveApiUrl(`/api/admin/teachers/${teacherId}?role=admin`), {
             method: 'DELETE',
             headers: delHeaders,
           });

@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { resolveApiUrl } from '../lib/apiClient';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
   Sparkles, 
@@ -203,7 +204,7 @@ export default function LandingPage({ onNavigate, onShowToast }: LandingPageProp
     const loadData = async () => {
       try {
         // Fetch Landing Page config
-        const confRes = await fetch('/api/landing-page');
+        const confRes = await fetch(resolveApiUrl('/api/landing-page'));
         if (confRes.ok) {
           const confData = await confRes.json();
           setConfig(confData);
@@ -212,7 +213,7 @@ export default function LandingPage({ onNavigate, onShowToast }: LandingPageProp
 
         // Fetch verified public statistics (Phase B0.2: never invent fallback numbers or trust unverified client cache)
         try {
-          const statsRes = await fetch('/api/public/stats');
+          const statsRes = await fetch(resolveApiUrl('/api/public/stats'));
           if (statsRes.ok) {
             const statsData = await statsRes.json();
             const isVerifiedAvailable =
@@ -369,7 +370,7 @@ export default function LandingPage({ onNavigate, onShowToast }: LandingPageProp
         return;
       }
 
-      const res = await fetch('/api/landing-page', {
+      const res = await fetch(resolveApiUrl('/api/landing-page'), {
         method: 'PUT',
         headers,
         body: JSON.stringify(editForm)

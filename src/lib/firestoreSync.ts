@@ -18,6 +18,7 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
+import { resolveApiUrl } from './apiClient';
 import firebaseConfig from '../../firebase-applet-config.json';
 import {
   auth,
@@ -1747,13 +1748,40 @@ export async function fetchSubmissionsFromFirestore(
   return res.items;
 }
 
+function normalizeFirestoreSessionDoc(d: any, nowIso = new Date().toISOString()): DiagnosticSession {
+  const data = d.data() as any;
+  const createdIso = toIsoTimestamp(data.createdAt) || nowIso;
+  const updatedIso = toIsoTimestamp(data.updatedAt) || createdIso;
+  // Phase B0: NEVER auto-interpret legacy isActive === false as frozen!
+  const lifecycleState = normalizeSessionLifecycle({
+    lifecycleState: data.lifecycleState,
+    isActive: data.isActive,
+    isFrozen: data.isFrozen,
+    closedAt: toIsoTimestamp(data.closedAt) || data.closedAt,
+  });
+  const legacyFlags = deriveLegacySessionFlags(lifecycleState);
+  return {
+    ...data,
+    sessionId: String(data.sessionId || d.id).toUpperCase().trim(),
+    classNumber: data.classNumber || data.class || '1',
+    questions: Array.isArray(data.questions) ? data.questions : [],
+    isActive: legacyFlags.isActive,
+    isFrozen: legacyFlags.isFrozen,
+    lifecycleState,
+    createdAt: createdIso,
+    updatedAt: updatedIso,
+    syncState: 'synced',
+    cloudSyncedAt: updatedIso,
+  } as DiagnosticSession;
+}
+
 /**
  * Fetches all teacher-owned (or admin-visible) sessions directly from Firestore.
  */
 export async function fetchSessionsFromFirestore(
   ctx?: FirestoreSyncContextOverride
 ): Promise<DiagnosticSession[]> {
-  const { targetDb, uid, isAdmin } = resolveTeacherContext(ctx);
+  const { targetDb, uid } = resolveTeacherContext(ctx);
   const ops = resolveOps(ctx);
   if (!uid) return [];
 
@@ -1766,32 +1794,7 @@ export async function fetchSessionsFromFirestore(
     // Phase B0: Platform admin role does NOT automatically fetch all teachers' private sessions.
     const q = ops.query(ops.collection(targetDb, path), ops.where('teacherId', '==', uid));
     const snap = await ops.getDocs(q);
-    return snap.docs.map((d) => {
-      const data = d.data() as any;
-      const createdIso = toIsoTimestamp(data.createdAt) || nowIso;
-      const updatedIso = toIsoTimestamp(data.updatedAt) || createdIso;
-      // Phase B0: NEVER auto-interpret legacy isActive === false as frozen!
-      const lifecycleState = normalizeSessionLifecycle({
-        lifecycleState: data.lifecycleState,
-        isActive: data.isActive,
-        isFrozen: data.isFrozen,
-        closedAt: toIsoTimestamp(data.closedAt) || data.closedAt,
-      });
-      const legacyFlags = deriveLegacySessionFlags(lifecycleState);
-      return {
-        ...data,
-        sessionId: String(data.sessionId || d.id).toUpperCase().trim(),
-        classNumber: data.classNumber || data.class || '1',
-        questions: Array.isArray(data.questions) ? data.questions : [],
-        isActive: legacyFlags.isActive,
-        isFrozen: legacyFlags.isFrozen,
-        lifecycleState,
-        createdAt: createdIso,
-        updatedAt: updatedIso,
-        syncState: 'synced',
-        cloudSyncedAt: updatedIso,
-      } as DiagnosticSession;
-    });
+    return snap.docs.map((d) => normalizeFirestoreSessionDoc(d, nowIso));
   } catch (error: any) {
     if (!ctx?.uid && (!auth.currentUser || auth.currentUser.isAnonymous || !auth.currentUser.emailVerified)) {
       return [];
@@ -1800,6 +1803,64 @@ export async function fetchSessionsFromFirestore(
     console.warn('Firestore sessions fetch warning:', errMsg);
     return [];
   }
+}
+
+/**
+ * Subscribes to live Firestore updates for the authenticated teacher's own sessions
+ * (create / update / delete). Strictly scoped by teacherId == uid even for platform admins.
+ */
+export function subscribeTeacherSessionsFirestore(
+  onSessions: (
+    items: DiagnosticSession[],
+    meta: { fromCache: boolean; authoritative: boolean }
+  ) => void,
+  opts?: { ctx?: FirestoreSyncContextOverride }
+): () => void {
+  const { targetDb, uid } = resolveTeacherContext(opts?.ctx);
+  const ops = resolveOps(opts?.ctx);
+  if (!uid) return () => {};
+
+  const path = 'sessions';
+  let cancelled = false;
+  let unsubSnapshot: (() => void) | null = null;
+
+  ensureVerifiedTeacherReady(opts?.ctx)
+    .then((ready) => {
+      if (cancelled || !ready) return;
+      const q = ops.query(ops.collection(targetDb, path), ops.where('teacherId', '==', uid));
+      unsubSnapshot = ops.onSnapshot(
+        q,
+        (snapshot: any) => {
+          if (cancelled) return;
+          const nowIso = new Date().toISOString();
+          const items = (snapshot.docs || [])
+            .map((d: any) => normalizeFirestoreSessionDoc(d, nowIso))
+            .sort((a: DiagnosticSession, b: DiagnosticSession) =>
+              String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+            );
+          const fromCache = Boolean(snapshot.metadata?.fromCache);
+          onSessions(items, { fromCache, authoritative: !fromCache });
+        },
+        (error: any) => {
+          if (
+            !opts?.ctx &&
+            (!auth.currentUser || auth.currentUser.isAnonymous || !auth.currentUser.emailVerified)
+          ) {
+            return;
+          }
+          const msg = recordFirestoreErrorSafe(error, OperationType.LIST, path);
+          console.warn('Firestore sessions onSnapshot warning:', msg);
+        }
+      );
+    })
+    .catch(() => {
+      // Safe no-op on readiness failure
+    });
+
+  return () => {
+    cancelled = true;
+    if (unsubSnapshot) unsubSnapshot();
+  };
 }
 
 /**
@@ -3523,6 +3584,65 @@ export async function deletePedagogicalNotificationInFirestore(
   }
 }
 
+/**
+ * Subscribes to live Firestore updates for the authenticated teacher's private notifications
+ * at users/{uid}/notifications (create / mark-read update / delete).
+ */
+export function subscribeTeacherNotificationsFirestore(
+  onNotifications: (
+    items: PedagogicalNotification[],
+    meta: { unreadCount: number; fromCache: boolean; authoritative: boolean }
+  ) => void,
+  opts?: { ctx?: FirestoreSyncContextOverride }
+): () => void {
+  const { targetDb, uid } = resolveTeacherContext(opts?.ctx);
+  if (!uid) return () => {};
+
+  const ops = resolveOps(opts?.ctx);
+  const colPath = `users/${uid}/notifications`;
+  let cancelled = false;
+  let unsubSnapshot: (() => void) | null = null;
+
+  ensureVerifiedTeacherReady(opts?.ctx)
+    .then((ready) => {
+      if (cancelled || !ready) return;
+      const q = ops.query(ops.collection(targetDb, colPath), ops.orderBy('createdAt', 'desc'));
+      unsubSnapshot = ops.onSnapshot(
+        q,
+        (snapshot: any) => {
+          if (cancelled) return;
+          const items: PedagogicalNotification[] = (snapshot.docs || [])
+            .map((d: any) => ({ ...(d.data() as PedagogicalNotification), id: d.id }))
+            .filter((n: PedagogicalNotification) => !n.teacherId || n.teacherId === uid)
+            .sort((a: PedagogicalNotification, b: PedagogicalNotification) =>
+              String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+            );
+          const unreadCount = items.filter((n) => !n.isRead).length;
+          const fromCache = Boolean(snapshot.metadata?.fromCache);
+          onNotifications(items, { unreadCount, fromCache, authoritative: !fromCache });
+        },
+        (error: any) => {
+          if (
+            !opts?.ctx &&
+            (!auth.currentUser || auth.currentUser.isAnonymous || !auth.currentUser.emailVerified)
+          ) {
+            return;
+          }
+          const errMsg = recordFirestoreErrorSafe(error, OperationType.LIST, colPath);
+          console.warn('Firestore notifications onSnapshot warning:', errMsg);
+        }
+      );
+    })
+    .catch(() => {
+      // Safe no-op on readiness failure
+    });
+
+  return () => {
+    cancelled = true;
+    if (unsubSnapshot) unsubSnapshot();
+  };
+}
+
 function sanitizeSafeHttpsUrl(raw: unknown): string {
   const val = String(raw ?? '').trim();
   if (!val) return '';
@@ -3958,7 +4078,7 @@ async function executeStudentOfflineSubmissionQueueSync(
           },
           cleanSid || undefined
         );
-        let res = await fetchImpl('/api/submissions/analyze-public', {
+        let res = await fetchImpl(resolveApiUrl('/api/submissions/analyze-public'), {
           method: 'POST',
           headers: reqHeaders,
           body: JSON.stringify({
@@ -3979,7 +4099,7 @@ async function executeStudentOfflineSubmissionQueueSync(
             cleanSid || undefined,
             { forceRefresh: true }
           );
-          res = await fetchImpl('/api/submissions/analyze-public', {
+          res = await fetchImpl(resolveApiUrl('/api/submissions/analyze-public'), {
             method: 'POST',
             headers: reqHeaders,
             body: JSON.stringify({
