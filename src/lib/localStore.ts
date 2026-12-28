@@ -749,22 +749,47 @@ export async function hasVerifiedConfirmedSubmissionReceipt(params: {
   answersHash?: string;
   deliveryReceiptId?: string;
 }): Promise<boolean> {
-  const receipt = await getConfirmedSubmissionReceipt(params.submissionId);
+  const cleanId = String(params?.submissionId || '').trim();
+  const cleanSession = String(params?.sessionId || '').toUpperCase().trim();
+  const cleanUid = String(params?.studentAuthUid || '').trim();
+  const expectedAnswersHash =
+    typeof params?.answersHash === 'string' ? params.answersHash.trim() : '';
+
+  if (!cleanId || !cleanSession || !cleanUid || !expectedAnswersHash) {
+    return false;
+  }
+
+  const receipt = await getConfirmedSubmissionReceipt(cleanId);
   if (!receipt) return false;
   if (
-    receipt.submissionId !== String(params.submissionId || '').trim() ||
-    receipt.sessionId !== String(params.sessionId || '').toUpperCase().trim() ||
-    receipt.studentAuthUid !== String(params.studentAuthUid || '').trim()
+    String(receipt.submissionId || '').trim() !== cleanId ||
+    String(receipt.sessionId || '').toUpperCase().trim() !== cleanSession ||
+    String(receipt.studentAuthUid || '').trim() !== cleanUid
   ) {
     return false;
   }
-  if (params.answersHash && receipt.answersHash) {
-    return params.answersHash === receipt.answersHash;
+
+  const storedAnswersHash =
+    typeof receipt.answersHash === 'string' ? receipt.answersHash.trim() : '';
+  if (!storedAnswersHash || storedAnswersHash !== expectedAnswersHash) {
+    return false;
   }
-  if (params.deliveryReceiptId && receipt.deliveryReceiptId) {
-    return params.deliveryReceiptId === receipt.deliveryReceiptId;
+
+  if (params.deliveryReceiptId !== undefined) {
+    const expectedDeliveryReceiptId =
+      typeof params.deliveryReceiptId === 'string' ? params.deliveryReceiptId.trim() : '';
+    const storedDeliveryReceiptId =
+      typeof receipt.deliveryReceiptId === 'string' ? receipt.deliveryReceiptId.trim() : '';
+    if (
+      !expectedDeliveryReceiptId ||
+      !storedDeliveryReceiptId ||
+      storedDeliveryReceiptId !== expectedDeliveryReceiptId
+    ) {
+      return false;
+    }
   }
-  return Boolean(receipt.confirmedAt);
+
+  return true;
 }
 
 // Offline queued violation events (preserving deterministic seq across reconnects and late sync)

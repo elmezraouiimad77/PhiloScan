@@ -70,6 +70,7 @@ import {
   isOriginAllowedByCors,
   isPersistentHmacSecretConfigured,
   parseAllowedCorsOrigins,
+  shouldBypassMissingAppCheckHeader,
 } from './src/server/deploymentConfig';
 
 // Load environmental variables
@@ -128,12 +129,6 @@ try {
   console.error('Failed to read firebase-applet-config.json:', err);
 }
 
-function isAppCheckRequiredOnMissingHeader(): boolean {
-  if (process.env.REQUIRE_APP_CHECK === 'true') return true;
-  if (process.env.REQUIRE_APP_CHECK === 'false') return false;
-  const configuredSiteKey = String(process.env.VITE_FIREBASE_APP_CHECK_SITE_KEY || '').trim() || firebaseRecaptchaSiteKey;
-  return Boolean(configuredSiteKey);
-}
 
 // Helper to push stats to Firestore (Option A: handled by authenticated client, never unauthenticated server)
 async function syncStatsToFirestore(_statsObj: any) {
@@ -535,11 +530,13 @@ const defaultHooks: SecurityVerificationHooks = {
   verifyIdToken: (token) => verifyFirebaseIdToken(token),
   verifyAppCheck: async (tokenHeader) => {
     const clean = typeof tokenHeader === 'string' ? tokenHeader.trim() : '';
-    if (!clean && !isAppCheckRequiredOnMissingHeader()) {
+    const configuredSiteKey =
+      String(process.env.VITE_FIREBASE_APP_CHECK_SITE_KEY || '').trim() || firebaseRecaptchaSiteKey;
+    if (!clean && shouldBypassMissingAppCheckHeader(process.env, configuredSiteKey)) {
       return { valid: true, bypassedInDev: true };
     }
     return verifyAppCheckToken(tokenHeader, {
-      allowMissingInDev: process.env.ALLOW_MISSING_APP_CHECK_IN_DEV !== 'false',
+      allowMissingInDev: false,
     });
   },
   checkTeacherActive: (uid, idToken) => isTeacherActiveViaRest(uid, idToken),

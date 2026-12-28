@@ -79,11 +79,31 @@ export function isOriginAllowedByCors(
   return allowedOrigins.includes(parsedOrigin.origin);
 }
 
+export const PLACEHOLDER_HMAC_SECRET = 'REPLACE_WITH_LONG_RANDOM_HMAC_SECRET';
+
 export function isPersistentHmacSecretConfigured(env: NodeJS.ProcessEnv = process.env): boolean {
   const analysisSecret = String(env.ANALYSIS_HMAC_SECRET || '').trim();
   const tokenSecret = String(env.AUTH_TOKEN_SECRET || '').trim();
   const candidate = analysisSecret || tokenSecret;
   if (!candidate) return false;
-  if (candidate === 'REPLACE_WITH_LONG_RANDOM_HMAC_SECRET') return false;
+  if (candidate === PLACEHOLDER_HMAC_SECRET) return false;
   return candidate.length >= 16;
+}
+
+/**
+ * Determines whether a completely absent X-Firebase-AppCheck header may bypass verification.
+ * Both REQUIRE_APP_CHECK="true" and ALLOW_MISSING_APP_CHECK_IN_DEV="false" strictly fail closed.
+ * Non-empty malformed tokens are always verified and never governed by this helper.
+ */
+export function shouldBypassMissingAppCheckHeader(
+  env: NodeJS.ProcessEnv = process.env,
+  configuredSiteKey?: string
+): boolean {
+  if (env.REQUIRE_APP_CHECK === 'true') return false;
+  if (env.ALLOW_MISSING_APP_CHECK_IN_DEV === 'false') return false;
+  if (env.REQUIRE_APP_CHECK === 'false') return true;
+  const siteKey =
+    String(env.VITE_FIREBASE_APP_CHECK_SITE_KEY || '').trim() ||
+    String(configuredSiteKey || '').trim();
+  return !siteKey;
 }

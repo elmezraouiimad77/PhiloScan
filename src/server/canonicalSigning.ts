@@ -5,6 +5,7 @@
 
 import crypto from 'crypto';
 import type { AnalysisVerificationResponse, SignedAnalysisEnvelope } from '../types';
+import { isPersistentHmacSecretConfigured } from './deploymentConfig';
 
 export const ENVELOPE_SCHEMA_VERSION = 1;
 export const DEFAULT_MAX_ENVELOPE_AGE_MS = 24 * 60 * 60 * 1000;
@@ -14,12 +15,17 @@ export const CONTENT_TRUTH_DISCLAIMER =
 const EPHEMERAL_DEV_HMAC_SECRET = crypto.randomBytes(32).toString('hex');
 let warnedMissingSecret = false;
 
-export function getAnalysisHmacKey(): string {
+export function getAnalysisHmacKey(env: NodeJS.ProcessEnv = process.env): string {
   const configured =
-    (process.env.ANALYSIS_HMAC_SECRET || '').trim() ||
-    (process.env.AUTH_TOKEN_SECRET || '').trim();
-  if (configured && configured.length >= 16) {
+    (env.ANALYSIS_HMAC_SECRET || '').trim() ||
+    (env.AUTH_TOKEN_SECRET || '').trim();
+  if (isPersistentHmacSecretConfigured(env) && configured) {
     return configured;
+  }
+  if (env.NODE_ENV === 'production') {
+    throw new Error(
+      'ANALYSIS_HMAC_SECRET is required in production and must not be a placeholder or shorter than 16 characters.'
+    );
   }
   if (!warnedMissingSecret) {
     warnedMissingSecret = true;

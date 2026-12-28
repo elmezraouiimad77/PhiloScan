@@ -6,30 +6,67 @@
 import fs from 'fs';
 import path from 'path';
 
-let cachedConfig: { projectId: string; firestoreDatabaseId: string } | null = null;
+const HARDCODED_PROD_PROJECT_ID = 'project-ae3ca3a5-d34f-42a5-a4a';
+const HARDCODED_PROD_DATABASE_ID = 'ai-studio-d15e3b81-015e-4e2a-bd5c-ec61f18d0bde';
+const DEFAULT_EMULATOR_PROJECT_ID = 'demo-philoscan-rules';
 
-export function getFirebaseRuntimeConfig(): { projectId: string; firestoreDatabaseId: string } {
-  if (cachedConfig) return cachedConfig;
-  const fallback = {
-    projectId: (process.env.FIREBASE_PROJECT_ID || '').trim() || 'project-ae3ca3a5-d34f-42a5-a4a',
-    firestoreDatabaseId:
-      (process.env.FIRESTORE_DATABASE_ID || '').trim() || 'ai-studio-d15e3b81-015e-4e2a-bd5c-ec61f18d0bde',
-  };
+let cachedBundledConfig: { projectId?: string; firestoreDatabaseId?: string } | null | undefined;
+let cachedProdConfig: { projectId: string; firestoreDatabaseId: string } | null = null;
+
+function readBundledFirebaseConfig(): { projectId?: string; firestoreDatabaseId?: string } | null {
+  if (cachedBundledConfig !== undefined) return cachedBundledConfig;
   try {
     const cfgPath = path.join(process.cwd(), 'firebase-applet-config.json');
     if (fs.existsSync(cfgPath)) {
       const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-      cachedConfig = {
-        projectId: parsed.projectId || fallback.projectId,
-        firestoreDatabaseId: parsed.firestoreDatabaseId || fallback.firestoreDatabaseId,
+      cachedBundledConfig = {
+        projectId: typeof parsed.projectId === 'string' ? parsed.projectId.trim() : undefined,
+        firestoreDatabaseId:
+          typeof parsed.firestoreDatabaseId === 'string' ? parsed.firestoreDatabaseId.trim() : undefined,
       };
-      return cachedConfig;
+      return cachedBundledConfig;
     }
   } catch {
     // Use fallback cleanly
   }
-  cachedConfig = fallback;
-  return cachedConfig;
+  cachedBundledConfig = null;
+  return null;
+}
+
+export function getFirebaseRuntimeConfig(
+  env: NodeJS.ProcessEnv = process.env
+): { projectId: string; firestoreDatabaseId: string } {
+  const emulatorHost = (env.FIRESTORE_EMULATOR_HOST || '').trim();
+  const bundled = readBundledFirebaseConfig();
+
+  if (emulatorHost) {
+    const prodProjectId = bundled?.projectId || HARDCODED_PROD_PROJECT_ID;
+    const projectId =
+      (env.FIREBASE_PROJECT_ID || '').trim() ||
+      (env.GCLOUD_PROJECT || '').trim() ||
+      DEFAULT_EMULATOR_PROJECT_ID;
+    if (projectId === prodProjectId || projectId === HARDCODED_PROD_PROJECT_ID) {
+      throw new Error(
+        `Refusing to route FIRESTORE_EMULATOR_HOST requests to production projectId "${projectId}". Set FIREBASE_PROJECT_ID=${DEFAULT_EMULATOR_PROJECT_ID}.`
+      );
+    }
+    const firestoreDatabaseId = (env.FIRESTORE_DATABASE_ID || '').trim() || '(default)';
+    return { projectId, firestoreDatabaseId };
+  }
+
+  if (env === process.env && cachedProdConfig) return cachedProdConfig;
+  const fallback = {
+    projectId: (env.FIREBASE_PROJECT_ID || '').trim() || HARDCODED_PROD_PROJECT_ID,
+    firestoreDatabaseId: (env.FIRESTORE_DATABASE_ID || '').trim() || HARDCODED_PROD_DATABASE_ID,
+  };
+  const resolved = {
+    projectId: bundled?.projectId || fallback.projectId,
+    firestoreDatabaseId: bundled?.firestoreDatabaseId || fallback.firestoreDatabaseId,
+  };
+  if (env === process.env) {
+    cachedProdConfig = resolved;
+  }
+  return resolved;
 }
 
 function decodeFirestoreValue(val: any): any {
