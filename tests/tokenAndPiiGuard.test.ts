@@ -157,7 +157,7 @@ test('verifyFirebaseIdToken validates RS256 signature & strict claims', async ()
     privateKey
   );
 
-  const verified = await verifyFirebaseIdToken(validToken, { certsOverride, nowSec });
+  const verified = await verifyFirebaseIdToken(validToken, { projectId: DEFAULT_FIREBASE_PROJECT_ID, certsOverride, nowSec });
   assert.ok(verified);
   assert.equal(verified.uid, 'teacher_uid_123');
   assert.equal(verified.email, 'teacher@example.ma');
@@ -177,7 +177,7 @@ test('verifyFirebaseIdToken validates RS256 signature & strict claims', async ()
     },
     privateKey
   );
-  assert.equal(await verifyFirebaseIdToken(wrongAudToken, { certsOverride, nowSec }), null);
+  assert.equal(await verifyFirebaseIdToken(wrongAudToken, { projectId: DEFAULT_FIREBASE_PROJECT_ID, certsOverride, nowSec }), null);
 
   // Expired token rejected
   const expiredToken = signJwtRs256(
@@ -192,7 +192,7 @@ test('verifyFirebaseIdToken validates RS256 signature & strict claims', async ()
     },
     privateKey
   );
-  assert.equal(await verifyFirebaseIdToken(expiredToken, { certsOverride, nowSec }), null);
+  assert.equal(await verifyFirebaseIdToken(expiredToken, { projectId: DEFAULT_FIREBASE_PROJECT_ID, certsOverride, nowSec }), null);
 });
 
 test('verifyAppCheckToken enforces dev-only missing bypass and rejects malformed tokens everywhere', async () => {

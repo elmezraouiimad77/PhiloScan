@@ -23,11 +23,11 @@ jobs:
           node-version: '22'
           cache: 'npm'
 
-      - name: Set up Java 21 (for Firestore Emulator)
+      - name: Set up Java 25 (for Firestore Emulator)
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
-          java-version: '21'
+          java-version: '25'
 
       - name: Install dependencies
         run: npm ci
@@ -81,7 +81,7 @@ jobs:
             console.log("Worker bundle verified clean (" + inputs.length + " modules, " + fs.statSync("/tmp/philoscan-worker.mjs").size + " bytes).");
           '
 
-      - name: Run Firestore Emulator rules & sync tests (sequential, Java 21)
+      - name: Run Firestore Emulator rules & sync tests (sequential, Java 25)
         env:
           FIREBASE_PROJECT_ID: demo-philoscan-rules
         run: npx --yes firebase-tools emulators:exec --project demo-philoscan-rules --only firestore "npx tsx --test --test-concurrency=1 tests/firestore.rules.test.ts tests/phase2b1.firestoreSync.test.ts tests/phase2b2.submissions.test.ts tests/answerIntegrity.test.ts"
