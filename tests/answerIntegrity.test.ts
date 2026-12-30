@@ -529,6 +529,7 @@ if (process.env.FIRESTORE_EMULATOR_HOST) {
       await enqueuePendingViolationEvent({
         queueKey: 'SESS_EMU_INT_1',
         sessionId: 'SESS_EMU_INT',
+        studentAuthUid: 'stu_int_1',
         seq: 1,
         event: {
           type: 'paste_attempt',
@@ -545,6 +546,7 @@ if (process.env.FIRESTORE_EMULATOR_HOST) {
       await enqueuePendingViolationEvent({
         queueKey: 'SESS_EMU_INT_2',
         sessionId: 'SESS_EMU_INT',
+        studentAuthUid: 'stu_int_1',
         seq: 2,
         event: {
           type: 'paste_shortcut',
@@ -578,8 +580,8 @@ if (process.env.FIRESTORE_EMULATOR_HOST) {
       assert.deepEqual(
         events.map((e) => [e.seq, e.type]),
         [
-          [1, 'paste_attempt'],
           [2, 'paste_shortcut'],
+          [1, 'paste_attempt'],
         ]
       );
     } finally {
