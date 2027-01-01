@@ -373,18 +373,11 @@ service cloud.firestore {
         );
 
         allow create, update: if isValidId(studentAuthUid) &&
+                              isStudentAnon() &&
+                              request.auth.uid == studentAuthUid &&
                               exists(/databases/$(database)/documents/publicSessions/$(sessionId)) &&
-                              get(/databases/$(database)/documents/publicSessions/$(sessionId)).data.isActive == true && (
-                                (
-                                  isSignedIn() &&
-                                  request.auth.uid == studentAuthUid &&
-                                  isValidPresence(incoming(), request.auth.uid)
-                                ) || (
-                                  request.auth == null &&
-                                  isValidGuestStudentUid(studentAuthUid) &&
-                                  isValidPresence(incoming(), studentAuthUid)
-                                )
-                              );
+                              get(/databases/$(database)/documents/publicSessions/$(sessionId)).data.isActive == true &&
+                              isValidPresence(incoming(), request.auth.uid);
 
         allow delete: if isSignedIn() && (
           isAdmin() ||
@@ -445,33 +438,17 @@ service cloud.firestore {
 
         allow create: if isValidId(eventId) &&
                       !exists(/databases/$(database)/documents/sessions/$(sessionId)/violationEvents/$(eventId)) &&
-                      exists(/databases/$(database)/documents/publicSessions/$(sessionId)) && (
+                      isStudentAnon() &&
+                      exists(/databases/$(database)/documents/publicSessions/$(sessionId)) &&
+                      (
+                        get(/databases/$(database)/documents/publicSessions/$(sessionId)).data.isActive == true ||
+                        exists(/databases/$(database)/documents/submissions/$(sessionId + '_' + request.auth.uid)) ||
                         (
-                          isSignedIn() &&
-                          (
-                            get(/databases/$(database)/documents/publicSessions/$(sessionId)).data.isActive == true ||
-                            exists(/databases/$(database)/documents/submissions/$(sessionId + '_' + request.auth.uid)) ||
-                            (
-                              get(/databases/$(database)/documents/publicSessions/$(sessionId)).data.updatedAt is timestamp &&
-                              request.time < get(/databases/$(database)/documents/publicSessions/$(sessionId)).data.updatedAt + duration.value(24, 'h')
-                            )
-                          ) &&
-                          isValidViolationEvent(incoming(), request.auth.uid)
-                        ) || (
-                          request.auth == null &&
-                          'studentAuthUid' in incoming() &&
-                          isValidGuestStudentUid(incoming().studentAuthUid) &&
-                          (
-                            get(/databases/$(database)/documents/publicSessions/$(sessionId)).data.isActive == true ||
-                            exists(/databases/$(database)/documents/submissions/$(sessionId + '_' + incoming().studentAuthUid)) ||
-                            (
-                              get(/databases/$(database)/documents/publicSessions/$(sessionId)).data.updatedAt is timestamp &&
-                              request.time < get(/databases/$(database)/documents/publicSessions/$(sessionId)).data.updatedAt + duration.value(24, 'h')
-                            )
-                          ) &&
-                          isValidViolationEvent(incoming(), incoming().studentAuthUid)
+                          get(/databases/$(database)/documents/publicSessions/$(sessionId)).data.updatedAt is timestamp &&
+                          request.time < get(/databases/$(database)/documents/publicSessions/$(sessionId)).data.updatedAt + duration.value(24, 'h')
                         )
-                      );
+                      ) &&
+                      isValidViolationEvent(incoming(), request.auth.uid);
 
         allow update: if false;
 
